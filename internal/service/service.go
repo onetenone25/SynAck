@@ -78,6 +78,11 @@ type App struct {
 	RateLimiter  *handshake.RateLimiter
 	Logger       *logx.Logger
 
+	// OnFileReceived is an optional platform/UI hook invoked after a received file
+	// passes whole-file BLAKE3 verification (e.g., exporting from Android app-private
+	// storage into the public system Download/SynAck folder via MediaStore).
+	OnFileReceived func(localPath, relPath string) (displayPath, contentURI string, err error)
+
 	mu          sync.RWMutex
 	state       State
 	subscribers map[int]chan Event
@@ -168,6 +173,11 @@ func (a *App) Close() error {
 		return a.Logger.Close()
 	}
 	return nil
+}
+
+// SetOnFileReceived registers an optional post-receive platform export hook.
+func (a *App) SetOnFileReceived(fn func(localPath, relPath string) (string, string, error)) {
+	a.OnFileReceived = fn
 }
 
 // State returns the current state machine state.
@@ -457,12 +467,35 @@ func (a *App) dispatchIncomingConn(
 		},
 	})
 	if err != nil {
-		a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, nil, err)
+		a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, nil, "", err)
 		a.setState(StateFailed, err.Error())
 		return nil, true, err
 	}
 
-	a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, res, nil)
+	var firstContentURI string
+	if a.OnFileReceived != nil && res != nil {
+		for i := range res.Files {
+			f := &res.Files[i]
+			dispPath, uri, expErr := a.OnFileReceived(f.SavedPath, f.RelPath)
+			if expErr != nil {
+				a.Logger.Error("service", expErr, "post-receive platform export failed; keeping local copy", map[string]any{
+					"rel_path": f.RelPath,
+				})
+				continue
+			}
+			if dispPath != "" {
+				f.SavedPath = dispPath
+				if i == 0 {
+					res.SavedPath = dispPath
+				}
+			}
+			if uri != "" && firstContentURI == "" {
+				firstContentURI = uri
+			}
+		}
+	}
+
+	a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, res, firstContentURI, nil)
 	a.setState(StateCompleted, fmt.Sprintf("接收完成: %s", res.SavedPath))
 	return res, true, nil
 }

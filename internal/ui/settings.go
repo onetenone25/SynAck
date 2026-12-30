@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -23,7 +24,12 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 	nameEntry.SetText(cfg.DeviceName)
 
 	saveDirEntry := widget.NewEntry()
-	saveDirEntry.SetText(cfg.SaveDir)
+	if runtime.GOOS == "android" {
+		saveDirEntry.SetText("/storage/emulated/0/Download/SynAck（系统公共下载目录）")
+		saveDirEntry.Disable()
+	} else {
+		saveDirEntry.SetText(cfg.SaveDir)
+	}
 	pickDirBtn := widget.NewButton("浏览...", func() {
 		dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
 			if err == nil && uri != nil {
@@ -31,6 +37,9 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 			}
 		}, g.win)
 	})
+	if runtime.GOOS == "android" {
+		pickDirBtn.Hide()
+	}
 
 	concSelect := widget.NewSelect([]string{"2", "3", "4", "5", "6", "7", "8"}, nil)
 	concSelect.SetSelected(strconv.Itoa(cfg.Concurrency))
@@ -64,7 +73,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 		if strings.TrimSpace(nameEntry.Text) != "" {
 			updated.DeviceName = strings.TrimSpace(nameEntry.Text)
 		}
-		if strings.TrimSpace(saveDirEntry.Text) != "" {
+		if runtime.GOOS != "android" && strings.TrimSpace(saveDirEntry.Text) != "" {
 			updated.SaveDir = strings.TrimSpace(saveDirEntry.Text)
 		}
 		if n, err := strconv.Atoi(concSelect.Selected); err == nil && n >= 2 && n <= 8 {

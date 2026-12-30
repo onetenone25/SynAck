@@ -23,6 +23,7 @@ type HistoryRecord struct {
 	FileName        string    `json:"file_name"`
 	FileCount       int       `json:"file_count"`
 	LocalPath       string    `json:"local_path"`
+	ContentURI      string    `json:"content_uri,omitempty"` // Android MediaStore content:// URI for native viewer
 	Size            int64     `json:"size"`
 	FileHash        string    `json:"file_hash,omitempty"`
 	Status          string    `json:"status"` // "completed" | "failed" | "cancelled"
@@ -92,6 +93,24 @@ func (s *HistoryStore) List() []HistoryRecord {
 		return out[i].Timestamp.After(out[j].Timestamp)
 	})
 	return out
+}
+
+// UpdateLocation updates a record's LocalPath and ContentURI (e.g. after exporting a legacy Android file).
+func (s *HistoryStore) UpdateLocation(id, localPath, contentURI string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.records {
+		if s.records[i].ID == id {
+			if localPath != "" {
+				s.records[i].LocalPath = localPath
+			}
+			if contentURI != "" {
+				s.records[i].ContentURI = contentURI
+			}
+			return s.saveLocked()
+		}
+	}
+	return nil
 }
 
 // Remove deletes a single record by ID.

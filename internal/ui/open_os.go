@@ -6,9 +6,12 @@ import (
 	"runtime"
 )
 
-// openLocalPath opens a file or directory using the OS default handler (Files tab action).
-func openLocalPath(p string) error {
+// openLocalPath opens a file using the OS default handler (Files tab action).
+// On Android, it delegates to the native ACTION_VIEW intent using the MediaStore content:// URI.
+func openLocalPath(p, contentURI, fileName string) error {
 	switch runtime.GOOS {
+	case "android":
+		return androidOpenContentURI(contentURI, fileName)
 	case "windows":
 		return exec.Command("cmd", "/c", "start", "", p).Start()
 	case "darwin":
@@ -19,8 +22,11 @@ func openLocalPath(p string) error {
 }
 
 // revealInFolder opens the containing folder (and selects the file on Windows).
+// On Android, it launches the system Downloads folder / DocumentsUI.
 func revealInFolder(p string) error {
 	switch runtime.GOOS {
+	case "android":
+		return androidOpenDownloadsFolder()
 	case "windows":
 		return exec.Command("explorer", "/select,", p).Start()
 	case "darwin":

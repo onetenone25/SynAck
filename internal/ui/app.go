@@ -82,6 +82,7 @@ func Run(svc *service.App) error {
 // RunWithOptions starts the Fyne window with optional runtime diagnostics.
 func RunWithOptions(svc *service.App, opts RunOptions) error {
 	registerFyneTranslations()
+	attachPlatformHooks(svc)
 	fapp := app.NewWithID("org.synack.transfer")
 	if th := newSynackTheme(); th != nil {
 		fapp.Settings().SetTheme(th)

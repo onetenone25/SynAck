@@ -52,7 +52,7 @@ func (a *App) SaveConfig(cfg store.Config) error {
 	return nil
 }
 
-func (a *App) recordReceiveHistory(peerID, peerName, peerFP string, res *transfer.ReceiveResult, err error) {
+func (a *App) recordReceiveHistory(peerID, peerName, peerFP string, res *transfer.ReceiveResult, contentURI string, err error) {
 	if a.HistoryStore == nil {
 		return
 	}
@@ -61,6 +61,7 @@ func (a *App) recordReceiveHistory(peerID, peerName, peerFP string, res *transfe
 		PeerDeviceID:    peerID,
 		PeerName:        peerName,
 		PeerFingerprint: peerFP,
+		ContentURI:      contentURI,
 		Timestamp:       time.Now().UTC(),
 	}
 	if err != nil {
