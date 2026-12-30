@@ -269,6 +269,12 @@ func TestEnumerateLocalAddressesConsistency(t *testing.T) {
 				t.Errorf("IPv4 %s marked global but IsPublicIPv4=false", a.IP)
 			}
 		}
+		if a.IsVirtual && a.IsGlobal {
+			t.Errorf("virtual address %s (%s) must not have IsGlobal=true", a.IP, a.Interface)
+		}
+		if IsVirtualInterface(a.Interface) && !a.IsVirtual {
+			t.Errorf("virtual interface %q address %s not marked IsVirtual", a.Interface, a.IP)
+		}
 		if !a.IsIPv6 && IsVirtualIPv4(a.IP) {
 			if !a.IsVirtual {
 				t.Errorf("virtual/non-routable IPv4 %s not marked IsVirtual: %+v", a.IP, a)
@@ -384,6 +390,57 @@ func TestInspectIPv6Status(t *testing.T) {
 	}
 	if !equalStrings(lanV4, st.LANIPv4Addrs) {
 		t.Errorf("LANIPv4Addrs mismatch: status=%v candidates=%v", st.LANIPv4Addrs, lanV4)
+	}
+}
+
+func TestIsVirtualInterface(t *testing.T) {
+	virtuals := []string{
+		"UU P2P LAN Play",
+		"Meta",
+		"natpierce",
+		"vEthernet (Default Switch)",
+		"vEthernet (WSL)",
+		"Clash",
+		"mihomo-tun",
+		"tun0",
+		"tap0",
+		"utun3",
+		"wg0",
+		"docker0",
+		"br-1234abcd",
+		"veth9a8b7c",
+		"VMware Network Adapter VMnet8",
+		"VirtualBox Host-Only Network",
+		"Tailscale",
+		"ZeroTier One [abc]",
+		"Wintun Userspace Tunnel",
+		"Bluetooth Network Connection",
+	}
+	for _, name := range virtuals {
+		if !IsVirtualInterface(name) {
+			t.Errorf("IsVirtualInterface(%q) = false, want true", name)
+		}
+	}
+
+	physicals := []string{
+		"以太网",
+		"以太网 2",
+		"WLAN",
+		"Wi-Fi",
+		"本地连接",
+		"eth0",
+		"en0",
+		"enp3s0",
+		"ens33",
+		"wlan0",
+		"wlp2s0",
+		"rmnet_data0",
+		"usb0",
+	}
+	for _, name := range physicals {
+		if IsVirtualInterface(name) {
+			t.Errorf("IsVirtualInterface(%q) = true, want false", name)
+		}
 	}
 }
 

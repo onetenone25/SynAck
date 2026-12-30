@@ -20,7 +20,7 @@ const (
 	// DefaultMaxFiles keeps up to 10 rotated log files (approx 200MB total cap).
 	DefaultMaxFiles = 10
 	// asyncQueueSize buffers log entries so logging never blocks transfer.
-	asyncQueueSize = 4096
+	asyncQueueSize = 512
 )
 
 // Level represents log severity.

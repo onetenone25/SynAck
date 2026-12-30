@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 )
 
 // KeyStore abstracts secure storage of the device's long-term Ed25519 private key.
@@ -114,8 +115,107 @@ type LocalAddress struct {
 	IsGlobal  bool
 	// IsVirtual marks non-routable special-use IPv4 addresses (RFC 2544
 	// benchmarking/TUN 198.18.0.0/15, CGNAT 100.64.0.0/10, 0.0.0.0/8 and
-	// 240.0.0.0/4). These are never reported as public (IsGlobal is false).
+	// 240.0.0.0/4) as well as addresses belonging to known virtual/TUN/accelerator
+	// interfaces (e.g. Meta, UU P2P LAN Play, vEthernet, VMware, Docker).
+	// These are never reported as public (IsGlobal is false) or direct candidates.
 	IsVirtual bool
+}
+
+// IsVirtualInterface reports whether a network interface name heuristically
+// matches a known virtual, TUN/TAP, proxy/accelerator, hypervisor, or container
+// adapter (for example "UU P2P LAN Play", "Meta", "natpierce", "vEthernet (Default Switch)",
+// "tun0", "docker0"). Real physical interfaces such as "以太网", "WLAN", "Wi-Fi",
+// "eth0", "enp3s0", "wlan0", and "en0" return false.
+func IsVirtualInterface(name string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(name))
+	if trimmed == "" {
+		return false
+	}
+
+	// Substring matches for unmistakable multi-character virtual adapter signatures.
+	virtualSubstrings := []string{
+		"uu p2p",
+		"vethernet",
+		"hyper-v",
+		"vmware",
+		"vmnet",
+		"virtualbox",
+		"vbox",
+		"docker",
+		"podman",
+		"wintun",
+		"wireguard",
+		"tailscale",
+		"zerotier",
+		"natpierce",
+		"clash",
+		"mihomo",
+		"sing-box",
+		"singbox",
+		"v2ray",
+		"xray",
+		"hamachi",
+		"radmin",
+		"openvpn",
+		"nordlynx",
+		"npcap",
+		"loopback",
+		"teredo",
+		"isatap",
+		"6to4",
+		"bluetooth",
+		"virbr",
+		"flannel",
+		"calico",
+		"veth",
+	}
+	for _, sub := range virtualSubstrings {
+		if strings.Contains(trimmed, sub) {
+			return true
+		}
+	}
+
+	// Prefix matches for Linux/macOS/BSD kernel virtual devices.
+	for _, pfx := range []string{"br-", "cni", "utun", "feth", "docker"} {
+		if strings.HasPrefix(trimmed, pfx) {
+			return true
+		}
+	}
+
+	// Exact token matches (splitting on whitespace and common punctuation) so short
+	// names like "Meta", "WSL", "tun0", "tap0", "wg0", or "UU" do not false-positive
+	// on unrelated physical adapter names.
+	tokens := strings.FieldsFunc(trimmed, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '-', '_', '(', ')', '.', '/', ':':
+			return true
+		default:
+			return false
+		}
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "meta", "wsl", "tun", "tap", "wg", "uu":
+			return true
+		}
+		if isIndexedPrefix(tok, "tun") || isIndexedPrefix(tok, "tap") ||
+			isIndexedPrefix(tok, "utun") || isIndexedPrefix(tok, "wg") {
+			return true
+		}
+	}
+	return false
+}
+
+func isIndexedPrefix(tok, pfx string) bool {
+	if len(tok) <= len(pfx) || !strings.HasPrefix(tok, pfx) {
+		return false
+	}
+	for i := len(pfx); i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // EnumerateLocalAddresses inspects local network interfaces without generating any network traffic.
@@ -129,6 +229,7 @@ func EnumerateLocalAddresses() ([]LocalAddress, error) {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
+		isVirtualIface := IsVirtualInterface(iface.Name)
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
@@ -145,10 +246,14 @@ func EnumerateLocalAddresses() ([]LocalAddress, error) {
 				continue
 			}
 			isV6 := ip.To4() == nil
-			isVirtual := !isV6 && IsVirtualIPv4(ip)
-			isGlobal := IsGlobalIPv6(ip)
-			if !isV6 {
-				isGlobal = IsPublicIPv4(ip)
+			isVirtual := isVirtualIface || (!isV6 && IsVirtualIPv4(ip))
+			isGlobal := false
+			if !isVirtual {
+				if isV6 {
+					isGlobal = IsGlobalIPv6(ip)
+				} else {
+					isGlobal = IsPublicIPv4(ip)
+				}
 			}
 			out = append(out, LocalAddress{
 				Interface: iface.Name,
@@ -414,6 +519,9 @@ func InspectIPv6Status() IPv6Status {
 		return st
 	}
 	for _, a := range addrs {
+		if a.IsVirtual {
+			continue
+		}
 		if a.IsIPv6 {
 			if IsGlobalIPv6(a.IP) {
 				st.GlobalIPv6Addrs = append(st.GlobalIPv6Addrs, a.IP.String())

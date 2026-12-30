@@ -3,13 +3,19 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/pprof"
 	"strings"
 	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/lang"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -45,11 +51,41 @@ type GUI struct {
 	tabs           *container.AppTabs
 }
 
+var fyneLangOnce sync.Once
+
+// registerFyneTranslations fills missing built-in Fyne translation keys
+// (such as widget.Select's "(Select one)" placeholder in zh-Hans) so Fyne
+// never emits "Translation failure" warnings on Chinese locales.
+func registerFyneTranslations() {
+	fyneLangOnce.Do(func() {
+		zh := []byte(`{"(Select one)": "（请选择）"}`)
+		en := []byte(`{"(Select one)": "(Select one)"}`)
+		_ = lang.AddTranslationsForLocale(zh, fyne.Locale("zh_Hans"))
+		_ = lang.AddTranslationsForLocale(zh, fyne.Locale("zh"))
+		_ = lang.AddTranslationsForLocale(en, fyne.Locale("en"))
+	})
+}
+
+// RunOptions configures optional runtime diagnostics for the GUI.
+type RunOptions struct {
+	// MemProbeAfter, if > 0, prints Go runtime.MemStats after the window has
+	// idled for the given duration and closes the window cleanly.
+	MemProbeAfter time.Duration
+}
+
 // Run starts the cross-platform Fyne application window.
 // Per Section 14, startup opens zero listening sockets and emits zero network traffic.
 func Run(svc *service.App) error {
+	return RunWithOptions(svc, RunOptions{})
+}
+
+// RunWithOptions starts the Fyne window with optional runtime diagnostics.
+func RunWithOptions(svc *service.App, opts RunOptions) error {
+	registerFyneTranslations()
 	fapp := app.NewWithID("org.synack.transfer")
-	fapp.Settings().SetTheme(newSynackTheme())
+	if th := newSynackTheme(); th != nil {
+		fapp.Settings().SetTheme(th)
+	}
 
 	lang := i18n.LangZH
 	if strings.EqualFold(svc.Config.Language, "en") {
@@ -106,6 +142,43 @@ func Run(svc *service.App) error {
 		g.stopReceiving()
 		g.stopBrowserShare()
 	})
+
+	// Return startup font/layout scratch allocations back to the OS once the
+	// initial frame has settled (helps keep idle resident memory low).
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		runtime.GC()
+		debug.FreeOSMemory()
+	}()
+
+	if opts.MemProbeAfter > 0 {
+		go func() {
+			time.Sleep(opts.MemProbeAfter)
+			runtime.GC()
+			debug.FreeOSMemory()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			fmt.Printf("GO_MEMSTATS HeapAlloc=%.2fMB HeapInuse=%.2fMB HeapIdle=%.2fMB HeapReleased=%.2fMB HeapSys=%.2fMB TotalSys=%.2fMB NumGC=%d Goroutines=%d\n",
+				float64(ms.HeapAlloc)/(1024*1024),
+				float64(ms.HeapInuse)/(1024*1024),
+				float64(ms.HeapIdle)/(1024*1024),
+				float64(ms.HeapReleased)/(1024*1024),
+				float64(ms.HeapSys)/(1024*1024),
+				float64(ms.Sys)/(1024*1024),
+				ms.NumGC,
+				runtime.NumGoroutine(),
+			)
+			if pprofPath := os.Getenv("SYNACK_HEAP_PPROF"); pprofPath != "" {
+				if f, err := os.Create(pprofPath); err == nil {
+					_ = pprof.WriteHeapProfile(f)
+					_ = f.Close()
+				}
+			}
+			fyne.Do(func() {
+				win.Close()
+			})
+		}()
+	}
 
 	win.ShowAndRun()
 	return nil

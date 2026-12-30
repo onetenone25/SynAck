@@ -16,7 +16,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
 
 if [ -d "$ROOT_DIR/cmd/synack-gui" ]; then
   echo "=== Building Linux amd64 Fyne GUI ==="
-  CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+  CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -tags no_emoji -ldflags "-s -w" \
     -o "$DIST_DIR/synack-${VERSION}-linux-amd64" ./cmd/synack-gui
 
   # Create .deb layout if dpkg-deb is available

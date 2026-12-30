@@ -46,7 +46,7 @@ if ($WithGUI -and (Test-Path (Join-Path $RepoRoot "cmd\synack-gui"))) {
         $env:CXX = "zig c++ -target x86_64-windows-gnu"
     }
     $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "1"
-    & $GoExe build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $Dist "synack-$Version-windows-amd64.exe") ./cmd/synack-gui
+    & $GoExe build -trimpath -tags no_emoji -ldflags "-s -w -H=windowsgui" -o (Join-Path $Dist "synack-$Version-windows-amd64.exe") ./cmd/synack-gui
 
     # Package portable zip (contains exe + portable.flag + LICENSE + README.md + THIRD-PARTY-NOTICES.md)
     $PortDir = Join-Path $Dist "synack-$Version-windows-amd64-portable"

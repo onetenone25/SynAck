@@ -8,34 +8,26 @@ import (
 	"fyne.io/fyne/v2/theme"
 )
 
-// synackTheme delegates colors/sizes/icons to Fyne's default theme (automatically
-// following OS light/dark mode per Section 10) while loading a local system CJK
-// TrueType font when available so Chinese characters render crisply with zero binary bloat.
+// synackTheme delegates to Fyne's default theme so OS light/dark mode and
+// Fyne v2.8+'s native system CJK font fallback (fontscan) work across Windows,
+// Linux, and Android without duplicating a 9+ MB TTF buffer in the Go heap.
+// On minimal Linux systems without fontconfig/system CJK fallback, users may
+// optionally point SYNACK_FONT_PATH at a local .ttf/.otf file.
 type synackTheme struct {
-	base    fyne.Theme
-	cjkFont fyne.Resource
+	base       fyne.Theme
+	customFont fyne.Resource
 }
 
 func newSynackTheme() fyne.Theme {
-	candidates := []string{
-		`C:\Windows\Fonts\simhei.ttf`,
-		`C:\Windows\Fonts\msyh.ttf`,
-		`C:\Windows\Fonts\Deng.ttf`,
-		`/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf`,
-		`/usr/share/fonts/truetype/wqy/wqy-microhei.ttc`,
-		`/system/fonts/NotoSansCJK-Regular.ttc`,
-	}
-	var res fyne.Resource
-	for _, p := range candidates {
-		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-			res = fyne.NewStaticResource("cjk-font.ttf", data)
-			break
+	if customPath := os.Getenv("SYNACK_FONT_PATH"); customPath != "" {
+		if data, err := os.ReadFile(customPath); err == nil && len(data) > 0 {
+			return &synackTheme{
+				base:       theme.DefaultTheme(),
+				customFont: fyne.NewStaticResource("custom-font.ttf", data),
+			}
 		}
 	}
-	return &synackTheme{
-		base:    theme.DefaultTheme(),
-		cjkFont: res,
-	}
+	return theme.DefaultTheme()
 }
 
 func (t *synackTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
@@ -43,8 +35,8 @@ func (t *synackTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Co
 }
 
 func (t *synackTheme) Font(s fyne.TextStyle) fyne.Resource {
-	if t.cjkFont != nil && !s.Monospace {
-		return t.cjkFont
+	if t.customFont != nil && !s.Monospace {
+		return t.customFont
 	}
 	return t.base.Font(s)
 }
