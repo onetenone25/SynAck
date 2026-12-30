@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-linux:
+    name: Test & Vet (Linux amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Install Fyne build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+
+      - name: Run full test suite & vet
+        run: |
+          go vet ./...
+          go test -race -count=1 ./internal/...
+
+      - name: Build CLI & GUI binaries
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o synack ./cmd/synack
+          CGO_ENABLED=1 go build -trimpath -tags no_emoji -ldflags "-s -w" -o synack-gui ./cmd/synack-gui
+
+  test-windows:
+    name: Test & Build (Windows amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Run full test suite & vet
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "1"
+          go vet ./...
+          go test -count=1 ./internal/...
+
+      - name: Build CLI & GUI binaries
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags "-s -w" -o synack.exe ./cmd/synack
+          $env:CGO_ENABLED = "1"
+          go build -trimpath -tags no_emoji -ldflags "-s -w -H=windowsgui" -o synack-gui.exe ./cmd/synack-gui

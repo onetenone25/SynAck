@@ -20,6 +20,52 @@
 
 ---
 
+## 快速上手（首次使用引导）
+
+### 场景一：同一局域网互传（Wi-Fi / 网线）
+1. **收件方**：打开握手 SynAck → 勾选顶部 **「可被发现（局域网接收）」**（默认关闭，用完随时取消勾选即停）。
+2. **发件方**：点击 **「扫描附近设备」** → 在列表中找到对方点击 **「选择文件发送」**（也可直接将文件/文件夹拖入窗口）。
+3. **双端核对**：双方屏幕弹出同一串 **12 位验证码**，确认一致后各点「确认/接受」，收件方再核对文件名与大小后点击「接收」即开始高速并行传输。局域网首次验证通过后存入「已信任设备」，下次同局域网免核对 12 位码（仍会加密认证并询问是否接收文件）。
+
+### 场景二：跨网络 / 异地直连（优先 IPv6）
+1. **收件方**：点击 **「生成异地连接码」**（有效期 5 分钟），将 Base32 连接码或二维码通过微信/短信发给发件方。
+2. **发件方**：将连接码粘贴到「输入连接码 / 手动地址连接」框，点击发送文件/文件夹。软件自动按 **IPv6 直连 → 局域网 → STUN 打洞 → 手动地址** 顺序连接（如需零外部查询可勾选「绕过 STUN」）。
+3. **双端核对**：异地连接**每次都必须**双方核对 12 位验证码并手动确认，绝无跳过后门。
+4. 若提示对称 NAT（移动数据常见）导致打洞失败：可改用带 IPv6 的网络、开启路由器 IPv6 防火墙放行，或由收件方配置端口映射后通过手动 `IP:端口` 连接。
+
+### 便携版与数据位置
+- **安装版**：Windows 配置与日志位于 `%APPDATA%\SynAck\`；Linux 位于 `~/.config/synack/` 与 `~/.local/share/synack/logs/`；卸载安装版时会弹窗询问是否连带清理配置与日志（绝不删除已接收的文件）。
+- **便携版**：在可执行文件同目录放一个空文件 `portable.flag` 或 `data/` 文件夹，所有配置、信任列表与日志即保存在同目录 `data/` 下，拷走目录即可随身携带，删除目录即无残留。
+
+---
+
+## 从源码构建与跨平台打包
+
+### 本地运行与测试
+```bash
+# 运行全量测试（含 Fyne 无头 UI 测试与第 14 节性能/内存验收基准）
+go test -count=1 ./internal/...
+go vet ./...
+
+# 构建无依赖 CLI 核心版
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o synack ./cmd/synack
+
+# 构建 Fyne 图形界面版（推荐加 -tags no_emoji 缩减体积与启动内存）
+CGO_ENABLED=1 go build -trimpath -tags no_emoji -ldflags "-s -w" -o synack-gui ./cmd/synack-gui
+```
+
+### 一键打包脚本与 CI 自动发布
+- **Windows（便携 zip + CLI 32/64 位 + Inno Setup 安装版）**：运行 `.\scripts\build-release.ps1 -Version "0.1.0" -WithGUI`（安装 Inno Setup 6 后自动调用 `scripts/synack-installer.iss` 生成安装版）。
+- **Linux（`.deb` / `.rpm` / `AppImage` + CLI）**：在 Linux 主机运行 `./scripts/build-linux-packages.sh 0.1.0`。
+- **Android（arm + arm64 双架构 APK）**：在配置好 Android SDK/NDK 与 `fyne` CLI 的环境运行：
+  ```bash
+  fyne package -os android/arm,android/arm64 -app-id org.synack.transfer -name SynAck -tags no_emoji -icon assets/icon.png -src ./cmd/synack-gui
+  ```
+- **GitHub Actions 自动发布**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发 `Release` 工作流，自动构建 Windows / Linux / Android 全部产物并生成 `SHA256SUMS.txt` 发布到 GitHub Releases。
+- **Windows 7 SP1（32/64 位）说明**：Go 1.21+ 已停止支持 Win7，如需生成 Win7 兼容产物，请使用 Go 1.20.x 或 `go-win7` 工具链并通过 `-GoExe` 参数传给 `scripts/build-release.ps1`。
+
+---
+
 ## 隐私声明
 
 不收集、不上报、无遥测；除「检查更新」按钮（用户点击才联网）与异地连接 STUN（仅查地址）外，不产生任何对外请求。日志与诊断包中永不写入私钥、会话密钥与文件内容。

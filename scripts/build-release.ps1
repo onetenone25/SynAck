@@ -58,6 +58,20 @@ if ($WithGUI -and (Test-Path (Join-Path $RepoRoot "cmd\synack-gui"))) {
     if (Test-Path $ZipOut) { Remove-Item $ZipOut -Force }
     Compress-Archive -Path "$PortDir\*" -DestinationPath $ZipOut
     Write-Host "Portable package created: $ZipOut"
+
+    # Build Windows installer if Inno Setup (ISCC.exe) is installed
+    $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+    if (-not $iscc) {
+        $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        if (Test-Path $defaultIscc) { $iscc = Get-Item $defaultIscc }
+    }
+    if ($iscc) {
+        Write-Host "=== Building Windows amd64 Installer (Inno Setup) ==="
+        $issPath = Join-Path $PSScriptRoot "synack-installer.iss"
+        & $iscc.FullName "/DAppVersion=$Version" "/DArch=amd64" "/DBinaryPath=$(Join-Path $Dist "synack-$Version-windows-amd64.exe")" $issPath
+    } else {
+        Write-Host "[Info] Inno Setup (ISCC.exe) not found locally; skipping Windows setup .exe (built automatically in GitHub Actions)."
+    }
 }
 
 Write-Host "=== SHA256 Checksums ==="
