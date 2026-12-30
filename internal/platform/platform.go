@@ -130,19 +130,16 @@ func DefaultDownloadDir() string {
 	return filepath.Join(home, "Downloads", "SynAck")
 }
 
-// DefaultDeviceName returns the system hostname with a safe fallback (Section 18).
+// DefaultDeviceName returns the system hostname (or device model on Android) with a safe fallback (Section 18).
 func DefaultDeviceName() string {
-	name, err := os.Hostname()
-	if err != nil || name == "" {
-		return "SynAck-Device"
-	}
-	return name
+	return defaultDeviceNamePlatform()
 }
 
 // LocalAddress represents a non-loopback address enumerated locally (no network traffic).
 type LocalAddress struct {
 	Interface string
 	IP        net.IP
+	Mask      net.IPMask // IPv4/IPv6 subnet mask when available (used for directed LAN broadcast)
 	IsIPv6    bool
 	IsGlobal  bool
 	// IsVirtual marks non-routable special-use IPv4 addresses (RFC 2544
@@ -151,6 +148,74 @@ type LocalAddress struct {
 	// interfaces (e.g. Meta, UU P2P LAN Play, vEthernet, VMware, Docker).
 	// These are never reported as public (IsGlobal is false) or direct candidates.
 	IsVirtual bool
+}
+
+// DirectedBroadcastIP computes the IPv4 directed subnet broadcast address (e.g. 192.168.1.255)
+// for a LocalAddress if it is IPv4 with a valid 4-byte subnet mask.
+func (a LocalAddress) DirectedBroadcastIP() net.IP {
+	v4 := a.IP.To4()
+	if v4 == nil || len(a.Mask) == 0 {
+		return nil
+	}
+	m := a.Mask
+	if len(m) == 16 {
+		m = m[12:16]
+	}
+	if len(m) != 4 {
+		return nil
+	}
+	// Skip /32 point-to-point masks where directed broadcast equals the host IP.
+	if m[0] == 255 && m[1] == 255 && m[2] == 255 && m[3] == 255 {
+		return nil
+	}
+	b := make(net.IP, 4)
+	for i := 0; i < 4; i++ {
+		b[i] = v4[i] | ^m[i]
+	}
+	return b
+}
+
+type rawInterfaceAddr struct {
+	Interface string
+	IP        net.IP
+	Mask      net.IPMask
+}
+
+func enumerateViaStdNet() ([]rawInterfaceAddr, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []rawInterfaceAddr
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			var mask net.IPMask
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+				mask = v.Mask
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			out = append(out, rawInterfaceAddr{
+				Interface: iface.Name,
+				IP:        ip,
+				Mask:      mask,
+			})
+		}
+	}
+	return out, nil
 }
 
 // IsVirtualInterface reports whether a network interface name heuristically
@@ -251,50 +316,38 @@ func isIndexedPrefix(tok, pfx string) bool {
 }
 
 // EnumerateLocalAddresses inspects local network interfaces without generating any network traffic.
+// On Android 11+ (API 30+), this uses Bionic's getifaddrs() to avoid Go net.Interfaces()'s
+// SELinux-restricted RTM_GETLINK netlinkrib permission denied error.
 func EnumerateLocalAddresses() ([]LocalAddress, error) {
-	ifaces, err := net.Interfaces()
+	raw, err := enumerateRawInterfaceAddrs()
 	if err != nil {
 		return nil, err
 	}
 	var out []LocalAddress
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+	for _, r := range raw {
+		ip := r.IP
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || isUnspecifiedIP(ip) {
 			continue
 		}
-		isVirtualIface := IsVirtualInterface(iface.Name)
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
+		isVirtualIface := IsVirtualInterface(r.Interface)
+		isV6 := ip.To4() == nil
+		isVirtual := isVirtualIface || (!isV6 && IsVirtualIPv4(ip))
+		isGlobal := false
+		if !isVirtual {
+			if isV6 {
+				isGlobal = IsGlobalIPv6(ip)
+			} else {
+				isGlobal = IsPublicIPv4(ip)
+			}
 		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || isUnspecifiedIP(ip) {
-				continue
-			}
-			isV6 := ip.To4() == nil
-			isVirtual := isVirtualIface || (!isV6 && IsVirtualIPv4(ip))
-			isGlobal := false
-			if !isVirtual {
-				if isV6 {
-					isGlobal = IsGlobalIPv6(ip)
-				} else {
-					isGlobal = IsPublicIPv4(ip)
-				}
-			}
-			out = append(out, LocalAddress{
-				Interface: iface.Name,
-				IP:        ip,
-				IsIPv6:    isV6,
-				IsGlobal:  isGlobal,
-				IsVirtual: isVirtual,
-			})
-		}
+		out = append(out, LocalAddress{
+			Interface: r.Interface,
+			IP:        ip,
+			Mask:      r.Mask,
+			IsIPv6:    isV6,
+			IsGlobal:  isGlobal,
+			IsVirtual: isVirtual,
+		})
 	}
 	return out, nil
 }

@@ -42,9 +42,9 @@ type RemoteCodeOptions struct {
 // when opts.EnableSTUN && !opts.BypassSTUN (Hard Constraint #7: zero unsolicited
 // network requests).
 func (a *App) GenerateConnectCode(tcpPort int, opts RemoteCodeOptions) (*connectcode.Code, []netconnect.Candidate, *netconnect.NATProbeResult, error) {
-	cands, err := platform.BuildLocalCandidates(tcpPort)
-	if err != nil {
-		return nil, nil, nil, err
+	cands, enumErr := platform.BuildLocalCandidates(tcpPort)
+	if enumErr != nil {
+		a.Logger.Warn("service", logx.ErrConnectFailed, "本地网络接口枚举异常，将尝试继续通过 STUN 探测", map[string]any{"error": enumErr.Error()})
 	}
 
 	var natResult *netconnect.NATProbeResult

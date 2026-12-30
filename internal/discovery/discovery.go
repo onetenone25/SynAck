@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"synack/internal/logx"
+	"synack/internal/platform"
 	"synack/internal/version"
 )
 
@@ -100,9 +101,57 @@ func (b *Broadcaster) Start(ctx context.Context) error {
 		return err
 	}
 
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		return logx.NewError(logx.ErrDiscoveryStartFailed, "无法开启局域网发现广播", "请检查防火墙或本地网络权限", err)
+	type boundSender struct {
+		conn    *net.UDPConn
+		targets []*net.UDPAddr
+		iface   string
+	}
+	var senders []boundSender
+
+	// Bind one UDP sender per real (non-virtual) IPv4 LAN interface so Windows/Linux hosts
+	// with VPN/TUN/Hyper-V virtual NICs (e.g. Meta, UU P2P, vEthernet) always transmit
+	// directed subnet broadcasts (e.g. 192.168.1.255) out the actual physical LAN NIC!
+	if addrs, enumErr := platform.EnumerateLocalAddresses(); enumErr == nil {
+		seenIP := make(map[string]bool)
+		for _, a := range addrs {
+			if a.IsVirtual || a.IsIPv6 {
+				continue
+			}
+			v4 := a.IP.To4()
+			if v4 == nil || seenIP[v4.String()] {
+				continue
+			}
+			seenIP[v4.String()] = true
+			c, lerr := net.ListenUDP("udp4", &net.UDPAddr{IP: v4, Port: 0})
+			if lerr != nil {
+				continue
+			}
+			var tgs []*net.UDPAddr
+			if bcast := a.DirectedBroadcastIP(); bcast != nil {
+				tgs = append(tgs, &net.UDPAddr{IP: bcast, Port: b.port})
+			}
+			tgs = append(tgs,
+				&net.UDPAddr{IP: net.IPv4bcast, Port: b.port},
+				&net.UDPAddr{IP: net.ParseIP(DefaultMulticastGroup), Port: b.port},
+			)
+			senders = append(senders, boundSender{conn: c, targets: tgs, iface: a.Interface})
+		}
+	}
+
+	// Fallback single wildcard sender if no specific IPv4 NIC could be bound (e.g. isolated test env).
+	if len(senders) == 0 {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			return logx.NewError(logx.ErrDiscoveryStartFailed, "无法开启局域网发现广播", "请检查防火墙或本地网络权限", err)
+		}
+		senders = append(senders, boundSender{
+			conn: conn,
+			targets: []*net.UDPAddr{
+				{IP: net.IPv4bcast, Port: b.port},
+				{IP: net.ParseIP(DefaultMulticastGroup), Port: b.port},
+			},
+			iface: "default",
+		})
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -110,27 +159,29 @@ func (b *Broadcaster) Start(ctx context.Context) error {
 	b.cancel = cancel
 	b.done = done
 
-	targets := []*net.UDPAddr{
-		{IP: net.IPv4bcast, Port: b.port},
-		{IP: net.ParseIP(DefaultMulticastGroup), Port: b.port},
-	}
-
 	b.logger.Info("discovery", "broadcaster started", map[string]any{
-		"udp_port":  b.port,
-		"tcp_port":  b.beacon.TCPPort,
-		"pubkey_fp": b.beacon.PubKeyFP,
+		"udp_port":     b.port,
+		"tcp_port":     b.beacon.TCPPort,
+		"pubkey_fp":    b.beacon.PubKeyFP,
+		"sender_count": len(senders),
 	})
 
 	go func() {
 		defer close(done)
-		defer conn.Close()
+		defer func() {
+			for _, s := range senders {
+				_ = s.conn.Close()
+			}
+		}()
 
 		sendOnce := func() {
-			for _, dst := range targets {
-				if dst.IP == nil {
-					continue
+			for _, s := range senders {
+				for _, dst := range s.targets {
+					if dst.IP == nil {
+						continue
+					}
+					_, _ = s.conn.WriteToUDP(payload, dst)
 				}
-				_, _ = conn.WriteToUDP(payload, dst)
 			}
 		}
 
@@ -207,15 +258,14 @@ func (s *Scanner) Start(ctx context.Context) error {
 		return nil
 	}
 
-	// Prefer multicast listener; fall back to standard UDP broadcast listener if multicast fails.
-	var (
-		conn *net.UDPConn
-		err  error
-	)
-	mcastAddr := &net.UDPAddr{IP: net.ParseIP(DefaultMulticastGroup), Port: s.port}
-	conn, err = net.ListenMulticastUDP("udp4", nil, mcastAddr)
+	// Listen on 0.0.0.0:port so directed subnet broadcasts (e.g. 192.168.1.255) and
+	// 255.255.255.255 beacons are always received on Android, Linux, and Windows.
+	// (Binding ListenMulticastUDP on Linux/Android restricts the socket to 239.x.x.x only,
+	// dropping all standard LAN broadcasts and failing when Android Wi-Fi drops multicast.)
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: s.port})
 	if err != nil {
-		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: s.port})
+		mcastAddr := &net.UDPAddr{IP: net.ParseIP(DefaultMulticastGroup), Port: s.port}
+		conn, err = net.ListenMulticastUDP("udp4", nil, mcastAddr)
 		if err != nil {
 			return logx.NewError(logx.ErrDiscoveryStartFailed, "无法监听局域网设备广播", "请检查 UDP 端口是否被占用或防火墙放行", err)
 		}

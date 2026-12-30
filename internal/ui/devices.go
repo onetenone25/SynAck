@@ -16,21 +16,27 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 
 	"synack/internal/discovery"
+	"synack/internal/netconnect"
 	"synack/internal/platform"
 	"synack/internal/service"
 	"synack/internal/transfer"
 )
 
 func (g *GUI) buildDevicesTab() fyne.CanvasObject {
-	ipv6 := platform.InspectIPv6Status()
-	header := widget.NewLabel(fmt.Sprintf("%s  |  指纹: %s  |  IPv6: %s",
-		g.svc.Config.DeviceName, g.svc.Identity.Fingerprint(), ipv6.Summary))
+	header := widget.NewLabel("")
 	header.Wrapping = fyne.TextWrapWord
+	refreshHeader := func() {
+		ipv6 := platform.InspectIPv6Status()
+		header.SetText(fmt.Sprintf("%s  |  指纹: %s  |  IPv6: %s",
+			g.svc.Config.DeviceName, g.svc.Identity.Fingerprint(), ipv6.Summary))
+	}
+	refreshHeader()
 
 	codeInfoLabel := widget.NewLabel("")
 	codeInfoLabel.Wrapping = fyne.TextWrapWord
 	codeEntry := widget.NewMultiLineEntry()
-	codeEntry.SetMinRowsVisible(2)
+	codeEntry.SetMinRowsVisible(3)
+	codeEntry.Wrapping = fyne.TextWrapBreak
 	codeEntry.Disable()
 	codeEntry.Hide()
 
@@ -56,8 +62,13 @@ func (g *GUI) buildDevicesTab() fyne.CanvasObject {
 			qrHolder.RemoveAll()
 			return
 		}
-		g.startReceiveSession(true, false, func(tcpPort int, base32Code, short12 string) {
+		g.startReceiveSession(true, false, func(tcpPort int, base32Code, short12, detail string, codeErr error) {
 			fyne.Do(func() {
+				refreshHeader()
+				if codeErr != nil {
+					codeInfoLabel.SetText(fmt.Sprintf("局域网接收中（端口 %d）| 连接码未生成: %v", tcpPort, codeErr))
+					return
+				}
 				codeInfoLabel.SetText(fmt.Sprintf("局域网接收中（端口 %d）| 12 位短码: %s", tcpPort, short12))
 			})
 		})
@@ -65,9 +76,23 @@ func (g *GUI) buildDevicesTab() fyne.CanvasObject {
 
 	remoteBtn := widget.NewButton(g.t("devices.remote_code"), func() {
 		discoverCheck.SetChecked(false)
-		g.startReceiveSession(false, true, func(tcpPort int, base32Code, short12 string) {
+		refreshHeader()
+		codeInfoLabel.SetText("正在枚举本机 IPv6 并生成异地连接码...")
+		g.startReceiveSession(false, true, func(tcpPort int, base32Code, short12, detail string, codeErr error) {
 			fyne.Do(func() {
-				codeInfoLabel.SetText(fmt.Sprintf("异地接收中（端口 %d，5 分钟有效）\n12 位短码: %s", tcpPort, short12))
+				refreshHeader()
+				if codeErr != nil {
+					codeInfoLabel.SetText(fmt.Sprintf("异地监听端口 %d 已就绪，但生成连接码失败: %v\n建议：确认设备已联网/开启 IPv6，或关闭手机 VPN 后重试；也可由电脑端生成连接码、手机端粘贴发送。", tcpPort, codeErr))
+					codeEntry.Hide()
+					copyCodeBtn.Hide()
+					qrHolder.RemoveAll()
+					return
+				}
+				infoText := fmt.Sprintf("异地接收中（端口 %d，5 分钟有效）\n12 位短码: %s", tcpPort, short12)
+				if detail != "" {
+					infoText += "\n" + detail
+				}
+				codeInfoLabel.SetText(infoText)
 				codeEntry.SetText(base32Code)
 				codeEntry.Show()
 				copyCodeBtn.Show()
@@ -97,6 +122,7 @@ func (g *GUI) buildDevicesTab() fyne.CanvasObject {
 	// Nearby LAN devices section
 	nearbyBox := container.NewVBox(widget.NewLabel("点击「扫描附近设备」发现同局域网设备"))
 	scanBtn := widget.NewButton(g.t("devices.scan_lan"), func() {
+		refreshHeader()
 		g.statusLabel.SetText("正在扫描局域网设备（3 秒）...")
 		go func() {
 			peers, err := g.svc.ScanLAN(context.Background(), 0, 3*time.Second)
@@ -237,7 +263,7 @@ func (g *GUI) buildDevicesTab() fyne.CanvasObject {
 	))
 }
 
-func (g *GUI) startReceiveSession(discoverable, remote bool, onReady func(tcpPort int, base32Code, short12 string)) {
+func (g *GUI) startReceiveSession(discoverable, remote bool, onReady func(tcpPort int, base32Code, short12, detail string, codeErr error)) {
 	g.stopReceiving()
 	ctx, cancel := context.WithCancel(context.Background())
 	ctrl := transfer.NewController()
@@ -252,16 +278,32 @@ func (g *GUI) startReceiveSession(discoverable, remote bool, onReady func(tcpPor
 			ForceRemoteVerify: remote,
 			Controller:        ctrl,
 			OnListening: func(_ string, tcpPort int) {
-				var base32Code, short12 string
-				if code, _, _, cerr := g.svc.GenerateConnectCode(tcpPort, service.RemoteCodeOptions{
+				var base32Code, short12, detail string
+				code, cands, nat, cerr := g.svc.GenerateConnectCode(tcpPort, service.RemoteCodeOptions{
 					EnableSTUN: remote,
 					BypassSTUN: !remote,
-				}); cerr == nil {
+				})
+				if cerr == nil && code != nil {
 					base32Code, _ = code.EncodeBase32()
 					short12 = code.ShortCode12()
+					var v6Count int
+					for _, c := range cands {
+						if c.Tier == netconnect.TierIPv6Direct {
+							v6Count++
+						}
+					}
+					var parts []string
+					parts = append(parts, fmt.Sprintf("候选地址 %d 个（含公网 IPv6: %d 个）", len(cands), v6Count))
+					if nat != nil {
+						parts = append(parts, fmt.Sprintf("NAT: %s", nat.Classification))
+						if nat.Classification == netconnect.NATSymmetric && v6Count == 0 {
+							parts = append(parts, "提示：移动流量常见对称 NAT，建议双方开启 IPv6 或改由电脑生成连接码、手机端发送")
+						}
+					}
+					detail = strings.Join(parts, " | ")
 				}
 				if onReady != nil {
-					onReady(tcpPort, base32Code, short12)
+					onReady(tcpPort, base32Code, short12, detail, cerr)
 				}
 			},
 			Verify:         g.showVerifyModal,

@@ -444,6 +444,30 @@ func TestIsVirtualInterface(t *testing.T) {
 	}
 }
 
+func TestDirectedBroadcastIP(t *testing.T) {
+	a := LocalAddress{
+		IP:   net.ParseIP("192.168.1.26"),
+		Mask: net.CIDRMask(24, 32),
+	}
+	if got := a.DirectedBroadcastIP(); got == nil || got.String() != "192.168.1.255" {
+		t.Fatalf("DirectedBroadcastIP(192.168.1.26/24) = %v, want 192.168.1.255", got)
+	}
+	p2p := LocalAddress{
+		IP:   net.ParseIP("10.0.0.1"),
+		Mask: net.CIDRMask(32, 32),
+	}
+	if got := p2p.DirectedBroadcastIP(); got != nil {
+		t.Fatalf("DirectedBroadcastIP(/32) = %v, want nil", got)
+	}
+	v6 := LocalAddress{
+		IP:     net.ParseIP("2409:8a14::1"),
+		IsIPv6: true,
+	}
+	if got := v6.DirectedBroadcastIP(); got != nil {
+		t.Fatalf("DirectedBroadcastIP(IPv6) = %v, want nil", got)
+	}
+}
+
 func TestResolveAndroidDataPaths(t *testing.T) {
 	filesDir := t.TempDir()
 	dp, err := resolveAndroidDataPaths(filesDir, "")
