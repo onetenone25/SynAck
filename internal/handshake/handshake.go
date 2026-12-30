@@ -68,6 +68,7 @@ type Options struct {
 // (or LAN TOFU trust), and mutual Ed25519 identity signature proof all succeed (Hard Constraint #5).
 type Result struct {
 	Channel          *crypto.Channel
+	SessionSecret    []byte // Derived from TLS 1.3 EKM for authenticating parallel data connections (never logged)
 	PeerDeviceID     string
 	PeerName         string
 	PeerPublicKey    ed25519.PublicKey
@@ -100,15 +101,22 @@ type authProofPayload struct {
 
 // AsConnector performs the 5-step SynAck handshake on the initiating side.
 func AsConnector(ctx context.Context, rawConn net.Conn, opts Options) (*Result, error) {
-	return runHandshake(ctx, rawConn, RoleConnector, opts)
+	return runHandshake(ctx, rawConn, nil, nil, RoleConnector, opts)
 }
 
 // AsListener performs the 5-step SynAck handshake on the receiving side.
 func AsListener(ctx context.Context, rawConn net.Conn, opts Options) (*Result, error) {
-	return runHandshake(ctx, rawConn, RoleListener, opts)
+	return runHandshake(ctx, rawConn, nil, nil, RoleListener, opts)
 }
 
-func runHandshake(ctx context.Context, rawConn net.Conn, role Role, opts Options) (*Result, error) {
+// AsListenerWithEstablishedTLS continues the listener handshake when the caller
+// already established TLS 1.3 and peeked the initial MsgHello frame (used to multiplex
+// primary handshakes and authenticated MsgAttachData sub-connections on the same TCP port).
+func AsListenerWithEstablishedTLS(ctx context.Context, ch *crypto.Channel, firstHelloFrame []byte, opts Options) (*Result, error) {
+	return runHandshake(ctx, ch, ch, firstHelloFrame, RoleListener, opts)
+}
+
+func runHandshake(ctx context.Context, rawConn net.Conn, existingTLS *crypto.Channel, preReadHello []byte, role Role, opts Options) (*Result, error) {
 	if opts.Identity == nil {
 		return nil, logx.NewError(logx.ErrInvalidArgument, "缺少本机身份密钥", "请重启程序", nil)
 	}
@@ -155,7 +163,9 @@ func runHandshake(ctx context.Context, rawConn net.Conn, role Role, opts Options
 		ch  *crypto.Channel
 		err error
 	)
-	if role == RoleConnector {
+	if existingTLS != nil {
+		ch = existingTLS
+	} else if role == RoleConnector {
 		ch, err = crypto.WrapTLSClient(rawConn, opts.Timeout)
 	} else {
 		ch, err = crypto.WrapTLSServer(rawConn, opts.Timeout)
@@ -202,7 +212,13 @@ func runHandshake(ctx context.Context, rawConn net.Conn, role Role, opts Options
 			return nil, err
 		}
 	} else {
-		if err := protocol.ReadJSON(ch, protocol.MsgHello, &peerHello); err != nil {
+		if len(preReadHello) > 0 {
+			if err := json.Unmarshal(preReadHello, &peerHello); err != nil {
+				_ = ch.Close()
+				recordFailure(role, opts.RateLimiter, remoteAddr)
+				return nil, logx.NewError(logx.ErrFrameInvalid, "解析握手 Hello 失败", "请确认双方版本一致", err)
+			}
+		} else if err := protocol.ReadJSON(ch, protocol.MsgHello, &peerHello); err != nil {
 			_ = ch.Close()
 			recordFailure(role, opts.RateLimiter, remoteAddr)
 			return nil, err
@@ -438,8 +454,13 @@ func runHandshake(ctx context.Context, rawConn net.Conn, role Role, opts Options
 		"used_tofu":      usedTOFU,
 	})
 
+	sessionSecretHash := blake3.Sum256(append([]byte("synack-session-data-v1|"), ekm...))
+	sessionSecret := make([]byte, len(sessionSecretHash))
+	copy(sessionSecret, sessionSecretHash[:])
+
 	return &Result{
 		Channel:          ch,
+		SessionSecret:    sessionSecret,
 		PeerDeviceID:     peerHello.DeviceID,
 		PeerName:         peerHello.DeviceName,
 		PeerPublicKey:    peerPub,

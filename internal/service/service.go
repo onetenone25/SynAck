@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"net"
 	"runtime"
@@ -57,6 +59,13 @@ type Event struct {
 	Err      error
 }
 
+type attachedSession struct {
+	secret  []byte
+	extraCh chan net.Conn
+	closed  bool
+	mu      sync.Mutex
+}
+
 // App is the Service Layer coordinator (Section 9).
 // UI / CLI layers interact exclusively with App and never touch network/crypto internals directly.
 type App struct {
@@ -72,6 +81,9 @@ type App struct {
 	state       State
 	subscribers map[int]chan Event
 	nextSubID   int
+
+	sessMu   sync.RWMutex
+	sessions map[string]*attachedSession
 }
 
 // NewApp initializes storage, structured logging, DPAPI/file identity key, config, and trust store.
@@ -119,6 +131,7 @@ func NewApp(dataDirOverride string) (*App, error) {
 		"device_id":        identity.DeviceID(),
 		"pubkey_fp":        identity.Fingerprint(),
 		"discoverable_def": cfg.Discoverable,
+		"concurrency":      cfg.Concurrency,
 	})
 
 	return &App{
@@ -131,6 +144,7 @@ func NewApp(dataDirOverride string) (*App, error) {
 		Logger:      logger,
 		state:       StateIdle,
 		subscribers: make(map[int]chan Event),
+		sessions:    make(map[string]*attachedSession),
 	}, nil
 }
 
@@ -206,6 +220,9 @@ type ReceiveConfig struct {
 	DiscoveryPort    int // 0 => discovery.DefaultPort
 	Discoverable     bool
 	SaveDir          string
+	Concurrency      int // 0 => use Config.Concurrency (default 4)
+	RateLimitBPS     int64
+	Controller       *transfer.Controller
 	Verify           handshake.VerifyFunc
 	AcceptManifest   func(ctx context.Context, peerName string, m manifest.Manifest) (bool, error)
 	OnListening      func(addr string, tcpPort int)
@@ -213,22 +230,27 @@ type ReceiveConfig struct {
 }
 
 // ListenAndReceive starts a TCP listener (and optional LAN UDP broadcaster when Discoverable=true),
-// accepts incoming handshakes, verifies identity, and receives files into SaveDir.
+// multiplexing primary handshakes and authenticated parallel data connections on the same port.
 func (a *App) ListenAndReceive(ctx context.Context, rcfg ReceiveConfig) (*transfer.ReceiveResult, error) {
 	saveDir := rcfg.SaveDir
 	if saveDir == "" {
 		saveDir = a.Config.SaveDir
+	}
+	conc := rcfg.Concurrency
+	if conc <= 0 {
+		conc = a.Config.Concurrency
 	}
 
 	ln, tcpPort, err := listenDynamicPort(rcfg.ListenPort)
 	if err != nil {
 		return nil, err
 	}
-	defer ln.Close()
 
-	// Ensure listener unblocks immediately when ctx is cancelled.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	go func() {
-		<-ctx.Done()
+		<-runCtx.Done()
 		_ = ln.Close()
 	}()
 
@@ -242,7 +264,7 @@ func (a *App) ListenAndReceive(ctx context.Context, rcfg ReceiveConfig) (*transf
 			rcfg.DiscoveryPort,
 			a.Logger,
 		)
-		if err := bc.Start(ctx); err != nil {
+		if err := bc.Start(runCtx); err != nil {
 			a.Logger.Error("service", err, "LAN broadcaster failed to start; TCP listener remains active", nil)
 		} else {
 			defer bc.Stop()
@@ -256,60 +278,127 @@ func (a *App) ListenAndReceive(ctx context.Context, rcfg ReceiveConfig) (*transf
 		rcfg.OnListening(ln.Addr().String(), tcpPort)
 	}
 
+	type primaryOutcome struct {
+		res *transfer.ReceiveResult
+		err error
+	}
+	primaryDone := make(chan primaryOutcome, 4)
+	var wg sync.WaitGroup
+
+	// Accept loop runs in background so extra MsgAttachData connections can arrive
+	// while a primary transfer is actively running!
+	acceptErrCh := make(chan error, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				if runCtx.Err() != nil {
+					acceptErrCh <- nil
+					return
+				}
+				acceptErrCh <- logx.NewError(logx.ErrListenFailed, "接收连接失败", "请检查网络状态", err)
+				return
+			}
+			wg.Add(1)
+			go func(raw net.Conn) {
+				defer wg.Done()
+				res, isPrimary, err := a.dispatchIncomingConn(runCtx, raw, saveDir, conc, rcfg)
+				if isPrimary {
+					primaryDone <- primaryOutcome{res: res, err: err}
+				}
+			}(conn)
+		}
+	}()
+
 	var lastResult *transfer.ReceiveResult
 	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				a.setState(StateIdle, "监听已停止")
+		select {
+		case out := <-primaryDone:
+			if out.err != nil {
+				a.emit(Event{Time: time.Now(), Kind: EventError, State: StateFailed, Err: out.err, Message: out.err.Error()})
+				if rcfg.StopAfterOneFile {
+					cancelRun()
+					wg.Wait()
+					a.setState(StateIdle, "单次接收结束")
+					return nil, out.err
+				}
+				a.setState(StateDiscoverable, "等待下一次连接")
+				continue
+			}
+			lastResult = out.res
+			if rcfg.StopAfterOneFile {
+				cancelRun()
+				wg.Wait()
+				a.setState(StateIdle, "接收完成")
 				return lastResult, nil
 			}
-			return lastResult, logx.NewError(logx.ErrListenFailed, "接收连接失败", "请检查网络状态", err)
-		}
-
-		res, err := a.handleIncomingConn(ctx, conn, saveDir, rcfg.Verify, rcfg.AcceptManifest)
-		if err != nil {
-			a.emit(Event{Time: time.Now(), Kind: EventError, State: StateFailed, Err: err, Message: err.Error()})
 			a.setState(StateDiscoverable, "等待下一次连接")
-			if rcfg.StopAfterOneFile {
-				a.setState(StateIdle, "单次接收结束")
-				return nil, err
-			}
-			continue
+
+		case err := <-acceptErrCh:
+			cancelRun()
+			wg.Wait()
+			a.setState(StateIdle, "监听已停止")
+			return lastResult, err
+
+		case <-ctx.Done():
+			cancelRun()
+			wg.Wait()
+			a.setState(StateIdle, "监听已停止")
+			return lastResult, nil
 		}
-		lastResult = res
-		if rcfg.StopAfterOneFile {
-			a.setState(StateIdle, "接收完成")
-			return res, nil
-		}
-		a.setState(StateDiscoverable, "等待下一次连接")
 	}
 }
 
-func (a *App) handleIncomingConn(
+func (a *App) dispatchIncomingConn(
 	ctx context.Context,
-	conn net.Conn,
+	raw net.Conn,
 	saveDir string,
-	verifyFn handshake.VerifyFunc,
-	acceptManifestFn func(ctx context.Context, peerName string, m manifest.Manifest) (bool, error),
-) (*transfer.ReceiveResult, error) {
-	defer conn.Close()
+	concurrency int,
+	rcfg ReceiveConfig,
+) (*transfer.ReceiveResult, bool, error) {
+	// Step 1: Establish TLS 1.3 and inspect first frame (MsgHello vs MsgAttachData).
+	ch, err := crypto.WrapTLSServer(raw, handshake.DefaultHandshakeTimeout)
+	if err != nil {
+		_ = raw.Close()
+		return nil, false, err
+	}
 
-	remoteIP := extractIP(conn.RemoteAddr())
+	_ = ch.SetDeadline(time.Now().Add(handshake.DefaultHandshakeTimeout))
+	firstFrame, err := protocol.ReadFrame(ch)
+	_ = ch.SetDeadline(time.Time{})
+	if err != nil {
+		_ = ch.Close()
+		return nil, false, err
+	}
+
+	// Branch A: Authenticated parallel data sub-connection!
+	if firstFrame.Type == protocol.MsgAttachData {
+		a.handleAttachData(ch, firstFrame.Payload)
+		return nil, false, nil
+	}
+
+	// Branch B: Primary handshake connection.
+	if firstFrame.Type != protocol.MsgHello {
+		_ = ch.Close()
+		return nil, false, nil
+	}
+	defer ch.Close()
+
+	remoteIP := extractIP(ch.RemoteAddr())
 	isLAN := platform.IsLANIP(remoteIP)
 
-	a.setState(StateConnected, fmt.Sprintf("收到来自 %s 的连接", conn.RemoteAddr()))
+	a.setState(StateConnected, fmt.Sprintf("收到来自 %s 的连接", ch.RemoteAddr()))
 	a.setState(StateHandshaking, "正在进行 TLS 1.3 与身份握手")
 
 	wrappedVerify := func(vctx context.Context, req handshake.VerifyRequest) (bool, error) {
 		a.setState(StateAwaitingVerify, fmt.Sprintf("等待核对验证码: %s", req.VerificationCode))
-		return verifyFn(vctx, req)
+		return rcfg.Verify(vctx, req)
 	}
 
-	hs, err := handshake.AsListener(ctx, conn, handshake.Options{
+	hs, err := handshake.AsListenerWithEstablishedTLS(ctx, ch, firstFrame.Payload, handshake.Options{
 		Identity:     a.Identity,
 		DeviceName:   a.Config.DeviceName,
-		Capabilities: protocol.CapSingleFile,
+		Capabilities: protocol.CapSingleFile | protocol.CapResume | protocol.CapDirectory,
 		IsLAN:        isLAN,
 		TrustStore:   a.TrustStore,
 		RateLimiter:  a.RateLimiter,
@@ -318,21 +407,37 @@ func (a *App) handleIncomingConn(
 	})
 	if err != nil {
 		a.setState(StateFailed, err.Error())
-		return nil, err
+		return nil, true, err
 	}
-	defer hs.Channel.Close()
 
 	a.setState(StateTransferring, fmt.Sprintf("握手通过，准备接收来自 %s 的文件", hs.PeerName))
 
+	extraCh := make(chan net.Conn, 8)
+	var registeredTID string
+	defer func() {
+		if registeredTID != "" {
+			a.unregisterSession(registeredTID)
+		}
+	}()
+
 	res, err := transfer.Receive(ctx, hs.Channel, transfer.ReceiveOptions{
-		SaveDir:        saveDir,
-		ConflictPolicy: a.Config.ConflictPolicy,
-		Logger:         a.Logger,
+		SaveDir:           saveDir,
+		SourceFingerprint: hs.PeerFingerprint,
+		ConflictPolicy:    a.Config.ConflictPolicy,
+		Concurrency:       concurrency,
+		Controller:        rcfg.Controller,
+		RateLimitBPS:      rcfg.RateLimitBPS,
+		ExtraConns:        extraCh,
+		Logger:            a.Logger,
+		OnManifestAccepted: func(tid string, _ int) {
+			registeredTID = tid
+			a.registerSession(tid, hs.SessionSecret, extraCh)
+		},
 		AcceptManifest: func(mctx context.Context, m manifest.Manifest) (bool, error) {
-			if acceptManifestFn == nil {
+			if rcfg.AcceptManifest == nil {
 				return false, nil
 			}
-			return acceptManifestFn(mctx, hs.PeerName, m)
+			return rcfg.AcceptManifest(mctx, hs.PeerName, m)
 		},
 		OnProgress: func(p transfer.Progress) {
 			cp := p
@@ -341,71 +446,162 @@ func (a *App) handleIncomingConn(
 	})
 	if err != nil {
 		a.setState(StateFailed, err.Error())
-		return nil, err
+		return nil, true, err
 	}
 
-	a.setState(StateCompleted, fmt.Sprintf("文件接收完成: %s", res.SavedPath))
-	return res, nil
+	a.setState(StateCompleted, fmt.Sprintf("接收完成: %s", res.SavedPath))
+	return res, true, nil
+}
+
+func (a *App) handleAttachData(ch *crypto.Channel, payload []byte) {
+	var req protocol.AttachDataPayload
+	if err := json.Unmarshal(payload, &req); err != nil {
+		_ = protocol.WriteJSON(ch, protocol.MsgAttachAck, protocol.AttachAckPayload{Accepted: false, Message: "invalid payload"})
+		_ = ch.Close()
+		return
+	}
+	subEKM, err := ch.ExportBindingMaterial()
+	if err != nil {
+		_ = ch.Close()
+		return
+	}
+
+	a.sessMu.RLock()
+	sess, ok := a.sessions[req.TransferID]
+	a.sessMu.RUnlock()
+	if !ok {
+		_ = protocol.WriteJSON(ch, protocol.MsgAttachAck, protocol.AttachAckPayload{Accepted: false, Message: "unknown transfer"})
+		_ = ch.Close()
+		return
+	}
+
+	expectedMAC := protocol.ComputeAttachMAC(sess.secret, req.TransferID, req.ConnIndex, subEKM)
+	if subtle.ConstantTimeCompare([]byte(req.AuthMACHex), []byte(expectedMAC)) != 1 {
+		a.Logger.Warn("service", logx.ErrSignatureInvalid, "rejected unauthenticated extra data connection", map[string]any{
+			"transfer_id": req.TransferID,
+			"conn_index":  req.ConnIndex,
+		})
+		_ = protocol.WriteJSON(ch, protocol.MsgAttachAck, protocol.AttachAckPayload{Accepted: false, Message: "auth failed"})
+		_ = ch.Close()
+		return
+	}
+
+	if err := protocol.WriteJSON(ch, protocol.MsgAttachAck, protocol.AttachAckPayload{Accepted: true}); err != nil {
+		_ = ch.Close()
+		return
+	}
+
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		_ = ch.Close()
+		return
+	}
+	select {
+	case sess.extraCh <- ch:
+		sess.mu.Unlock()
+	default:
+		sess.mu.Unlock()
+		_ = ch.Close()
+	}
+}
+
+func (a *App) registerSession(tid string, secret []byte, extraCh chan net.Conn) {
+	a.sessMu.Lock()
+	a.sessions[tid] = &attachedSession{secret: secret, extraCh: extraCh}
+	a.sessMu.Unlock()
+}
+
+func (a *App) unregisterSession(tid string) {
+	a.sessMu.Lock()
+	sess, ok := a.sessions[tid]
+	delete(a.sessions, tid)
+	a.sessMu.Unlock()
+
+	if ok {
+		sess.mu.Lock()
+		sess.closed = true
+		close(sess.extraCh)
+		sess.mu.Unlock()
+		for c := range sess.extraCh {
+			_ = c.Close()
+		}
+	}
+}
+
+// SendConfig customizes sending options (concurrency, rate limit, controller).
+type SendConfig struct {
+	Concurrency  int // 0 => Config.Concurrency (default 4)
+	RateLimitBPS int64
+	Controller   *transfer.Controller
 }
 
 // SendFile connects to targetAddr, completes the 5-step verified handshake, and sends filePath.
 func (a *App) SendFile(ctx context.Context, targetAddr, filePath string, verifyFn handshake.VerifyFunc) (manifest.Manifest, error) {
-	src, err := transfer.OpenFileSource(filePath)
-	if err != nil {
-		return manifest.Manifest{}, err
-	}
-	defer src.Close()
-	return a.SendSource(ctx, targetAddr, src, verifyFn)
+	return a.SendPaths(ctx, targetAddr, []string{filePath}, SendConfig{}, verifyFn)
 }
 
-// SendSource connects to targetAddr, completes the 5-step verified handshake, and sends any transfer.Source.
-func (a *App) SendSource(ctx context.Context, targetAddr string, src transfer.Source, verifyFn handshake.VerifyFunc) (manifest.Manifest, error) {
-	a.setState(StateConnected, fmt.Sprintf("正在连接 %s", targetAddr))
-
-	dialer := &net.Dialer{Timeout: handshake.DefaultConnectTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+// SendPaths sends one or more local files and/or directories (full directory trees) with parallel connections.
+func (a *App) SendPaths(ctx context.Context, targetAddr string, paths []string, scfg SendConfig, verifyFn handshake.VerifyFunc) (manifest.Manifest, error) {
+	hs, err := a.dialAndHandshake(ctx, targetAddr, verifyFn)
 	if err != nil {
-		appErr := logx.NewError(
-			logx.ErrConnectFailed,
-			fmt.Sprintf("无法连接到 %s", targetAddr),
-			"请确认双方在同一局域网、接收端已启动且防火墙已放行该端口",
-			err,
-		)
-		a.Logger.Error("service", appErr, "", map[string]any{"remote_addr": targetAddr})
-		a.setState(StateFailed, appErr.Message)
-		a.setState(StateIdle, "返回空闲")
-		return manifest.Manifest{}, appErr
-	}
-	defer conn.Close()
-
-	remoteIP := extractIP(conn.RemoteAddr())
-	isLAN := platform.IsLANIP(remoteIP)
-
-	a.setState(StateHandshaking, "正在进行 TLS 1.3 与身份握手")
-	wrappedVerify := func(vctx context.Context, req handshake.VerifyRequest) (bool, error) {
-		a.setState(StateAwaitingVerify, fmt.Sprintf("等待确认验证码: %s", req.VerificationCode))
-		return verifyFn(vctx, req)
-	}
-
-	hs, err := handshake.AsConnector(ctx, conn, handshake.Options{
-		Identity:     a.Identity,
-		DeviceName:   a.Config.DeviceName,
-		Capabilities: protocol.CapSingleFile,
-		IsLAN:        isLAN,
-		TrustStore:   a.TrustStore,
-		Verify:       wrappedVerify,
-		Logger:       a.Logger,
-	})
-	if err != nil {
-		a.setState(StateFailed, err.Error())
-		a.setState(StateIdle, "返回空闲")
 		return manifest.Manifest{}, err
 	}
 	defer hs.Channel.Close()
 
+	conc := scfg.Concurrency
+	if conc <= 0 {
+		conc = a.Config.Concurrency
+	}
+
+	a.setState(StateTransferring, fmt.Sprintf("开始向 %s 发送 %d 个路径", hs.PeerName, len(paths)))
+	m, err := transfer.SendPaths(ctx, hs.Channel, paths, transfer.SendOptions{
+		Concurrency:   conc,
+		RateLimitBPS:  scfg.RateLimitBPS,
+		Controller:    scfg.Controller,
+		DialExtraConn: a.makeDialExtraConn(targetAddr, hs.SessionSecret),
+		Logger:        a.Logger,
+		OnProgress: func(p transfer.Progress) {
+			cp := p
+			a.emit(Event{Time: time.Now(), Kind: EventProgress, State: StateTransferring, Progress: &cp})
+		},
+	})
+	if err != nil {
+		a.setState(StateFailed, err.Error())
+		a.setState(StateIdle, "返回空闲")
+		return m, err
+	}
+
+	a.setState(StateCompleted, fmt.Sprintf("发送完成: 共 %d 个文件", len(m.Files)))
+	a.setState(StateIdle, "返回空闲")
+	return m, nil
+}
+
+// SendSource connects to targetAddr, completes the 5-step verified handshake, and sends any transfer.Source.
+func (a *App) SendSource(ctx context.Context, targetAddr string, src transfer.Source, verifyFn handshake.VerifyFunc) (manifest.Manifest, error) {
+	return a.SendSourceWithConfig(ctx, targetAddr, src, SendConfig{}, verifyFn)
+}
+
+// SendSourceWithConfig sends any transfer.Source with configurable concurrency, rate limit, and controller.
+func (a *App) SendSourceWithConfig(ctx context.Context, targetAddr string, src transfer.Source, scfg SendConfig, verifyFn handshake.VerifyFunc) (manifest.Manifest, error) {
+	hs, err := a.dialAndHandshake(ctx, targetAddr, verifyFn)
+	if err != nil {
+		return manifest.Manifest{}, err
+	}
+	defer hs.Channel.Close()
+
+	conc := scfg.Concurrency
+	if conc <= 0 {
+		conc = a.Config.Concurrency
+	}
+
 	a.setState(StateTransferring, fmt.Sprintf("开始向 %s 发送 %s", hs.PeerName, src.Name()))
 	m, err := transfer.Send(ctx, hs.Channel, src, transfer.SendOptions{
-		Logger: a.Logger,
+		Concurrency:   conc,
+		RateLimitBPS:  scfg.RateLimitBPS,
+		Controller:    scfg.Controller,
+		DialExtraConn: a.makeDialExtraConn(targetAddr, hs.SessionSecret),
+		Logger:        a.Logger,
 		OnProgress: func(p transfer.Progress) {
 			cp := p
 			a.emit(Event{Time: time.Now(), Kind: EventProgress, State: StateTransferring, Progress: &cp})
@@ -420,6 +616,91 @@ func (a *App) SendSource(ctx context.Context, targetAddr string, src transfer.So
 	a.setState(StateCompleted, fmt.Sprintf("发送完成: %s", src.Name()))
 	a.setState(StateIdle, "返回空闲")
 	return m, nil
+}
+
+func (a *App) dialAndHandshake(ctx context.Context, targetAddr string, verifyFn handshake.VerifyFunc) (*handshake.Result, error) {
+	a.setState(StateConnected, fmt.Sprintf("正在连接 %s", targetAddr))
+
+	dialer := &net.Dialer{Timeout: handshake.DefaultConnectTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+	if err != nil {
+		appErr := logx.NewError(
+			logx.ErrConnectFailed,
+			fmt.Sprintf("无法连接到 %s", targetAddr),
+			"请确认双方在同一局域网、接收端已启动且防火墙已放行该端口",
+			err,
+		)
+		a.Logger.Error("service", appErr, "", map[string]any{"remote_addr": targetAddr})
+		a.setState(StateFailed, appErr.Message)
+		a.setState(StateIdle, "返回空闲")
+		return nil, appErr
+	}
+
+	remoteIP := extractIP(conn.RemoteAddr())
+	isLAN := platform.IsLANIP(remoteIP)
+
+	a.setState(StateHandshaking, "正在进行 TLS 1.3 与身份握手")
+	wrappedVerify := func(vctx context.Context, req handshake.VerifyRequest) (bool, error) {
+		a.setState(StateAwaitingVerify, fmt.Sprintf("等待确认验证码: %s", req.VerificationCode))
+		return verifyFn(vctx, req)
+	}
+
+	hs, err := handshake.AsConnector(ctx, conn, handshake.Options{
+		Identity:     a.Identity,
+		DeviceName:   a.Config.DeviceName,
+		Capabilities: protocol.CapSingleFile | protocol.CapResume | protocol.CapDirectory,
+		IsLAN:        isLAN,
+		TrustStore:   a.TrustStore,
+		Verify:       wrappedVerify,
+		Logger:       a.Logger,
+	})
+	if err != nil {
+		_ = conn.Close()
+		a.setState(StateFailed, err.Error())
+		a.setState(StateIdle, "返回空闲")
+		return nil, err
+	}
+	return hs, nil
+}
+
+func (a *App) makeDialExtraConn(targetAddr string, sessionSecret []byte) transfer.DialExtraConnFunc {
+	return func(ctx context.Context, transferID string, connIndex int) (net.Conn, error) {
+		raw, err := (&net.Dialer{Timeout: handshake.DefaultConnectTimeout}).DialContext(ctx, "tcp", targetAddr)
+		if err != nil {
+			return nil, err
+		}
+		subCh, err := crypto.WrapTLSClient(raw, handshake.DefaultHandshakeTimeout)
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		subEKM, err := subCh.ExportBindingMaterial()
+		if err != nil {
+			_ = subCh.Close()
+			return nil, err
+		}
+		mac := protocol.ComputeAttachMAC(sessionSecret, transferID, connIndex, subEKM)
+		_ = subCh.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := protocol.WriteJSON(subCh, protocol.MsgAttachData, protocol.AttachDataPayload{
+			TransferID: transferID,
+			ConnIndex:  connIndex,
+			AuthMACHex: mac,
+		}); err != nil {
+			_ = subCh.Close()
+			return nil, err
+		}
+		var ack protocol.AttachAckPayload
+		if err := protocol.ReadJSON(subCh, protocol.MsgAttachAck, &ack); err != nil {
+			_ = subCh.Close()
+			return nil, err
+		}
+		_ = subCh.SetDeadline(time.Time{})
+		if !ack.Accepted {
+			_ = subCh.Close()
+			return nil, fmt.Errorf("extra connection rejected: %s", ack.Message)
+		}
+		return subCh, nil
+	}
 }
 
 // ScanLAN listens for nearby discoverable SynAck devices for duration and stops cleanly.
@@ -452,7 +733,6 @@ func listenDynamicPort(listenPort int) (net.Listener, int, error) {
 		return ln, ln.Addr().(*net.TCPAddr).Port, nil
 	}
 
-	// Pick from dynamic/ephemeral range 49152..65535 per Section 18.
 	for port := 49152; port <= 65535; port++ {
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 		if err == nil {

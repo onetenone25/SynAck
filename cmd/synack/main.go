@@ -60,16 +60,20 @@ func printUsage() {
 
 用法:
   synack info                              查看本机身份、局域网/IPv6 地址与数据目录（不联网）
-  synack receive [选项]                    开启接收模式，等待对方握手并传输文件
+  synack receive [选项]                    开启接收模式，等待对方握手并传输文件/文件夹
       --discoverable                       开启局域网可被发现广播（默认关闭）
       --port <端口>                        指定监听端口（默认 0 = 在 49152-65535 自动选取）
+      --concurrency <2-8>                  并发连接数（默认 4）
+      --limit-mb <MB/s>                    限速（默认 0 = 不限速）
       --save-dir <目录>                    文件保存目录（默认使用 config.json 配置）
       --data-dir <目录>                    指定独立数据目录（便携/同机双实例测试用）
   synack scan [选项]                       扫描局域网内已开启「可被发现」的设备
       --timeout <时长>                     扫描时长（默认 4s）
-  synack send <文件路径> [选项]            发送单个文件给局域网设备
+  synack send <文件或文件夹...> [选项]     发送单个/多个文件或整个文件夹给局域网设备
       --to <IP:端口>                       直接指定接收端地址（如 192.168.1.20:49152）
       --scan                               先扫描局域网设备再选择发送目标
+      --concurrency <2-8>                  并发连接数（默认 4）
+      --limit-mb <MB/s>                    限速（默认 0 = 不限速）
       --data-dir <目录>                    指定独立数据目录（便携/同机双实例测试用）
   synack trust list                        查看已信任设备列表（TOFU）
   synack trust rename <设备ID> <新名称>    重命名已信任设备
@@ -118,9 +122,11 @@ func runReceive(ctx context.Context, args []string) {
 	fs := flag.NewFlagSet("receive", flag.ExitOnError)
 	port := fs.Int("port", 0, "TCP 监听端口（0=自动选取 49152-65535）")
 	discoverable := fs.Bool("discoverable", false, "是否开启局域网可被发现广播（默认关闭）")
+	concurrency := fs.Int("concurrency", 0, "并发连接数（2-8，0=使用配置默认值4）")
+	limitMB := fs.Float64("limit-mb", 0, "限速 MB/s（0=不限速）")
 	saveDir := fs.String("save-dir", "", "保存目录")
 	dataDir := fs.String("data-dir", "", "自定义数据目录")
-	once := fs.Bool("once", false, "接收完一个文件后退出")
+	once := fs.Bool("once", false, "接收完一次传输后退出")
 	_ = fs.Parse(args)
 
 	app, err := service.NewApp(*dataDir)
@@ -138,6 +144,8 @@ func runReceive(ctx context.Context, args []string) {
 		ListenPort:       *port,
 		Discoverable:     *discoverable,
 		SaveDir:          *saveDir,
+		Concurrency:      *concurrency,
+		RateLimitBPS:     int64(*limitMB * 1024 * 1024),
 		StopAfterOneFile: *once,
 		OnListening: func(_ string, tcpPort int) {
 			fmt.Printf("\n[接收就绪] 本机: %s (指纹 %s)\n", app.Config.DeviceName, app.Identity.Fingerprint())
@@ -192,17 +200,27 @@ func runScan(ctx context.Context, args []string) {
 }
 
 func runSend(ctx context.Context, args []string) {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(os.Stderr, "用法: synack send <文件路径> --to <IP:端口>  或  synack send <文件路径> --scan")
+	var paths []string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "-") {
+			flagArgs = args[i:]
+			break
+		}
+		paths = append(paths, args[i])
+	}
+	if len(paths) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: synack send <文件或文件夹...> --to <IP:端口>  或  --scan")
 		os.Exit(1)
 	}
-	filePath := args[0]
 
 	fs := flag.NewFlagSet("send", flag.ExitOnError)
 	target := fs.String("to", "", "目标接收端地址，例如 192.168.1.20:49152")
 	scanFirst := fs.Bool("scan", false, "扫描局域网设备并交互选择")
+	concurrency := fs.Int("concurrency", 0, "并发连接数（2-8，0=使用配置默认值4）")
+	limitMB := fs.Float64("limit-mb", 0, "限速 MB/s（0=不限速）")
 	dataDir := fs.String("data-dir", "", "自定义数据目录")
-	_ = fs.Parse(args[1:])
+	_ = fs.Parse(flagArgs)
 
 	app, err := service.NewApp(*dataDir)
 	if err != nil {
@@ -242,13 +260,16 @@ func runSend(ctx context.Context, args []string) {
 	defer unsub()
 	go renderEvents(evCh)
 
-	m, err := app.SendFile(ctx, targetAddr, filePath, func(_ context.Context, req handshake.VerifyRequest) (bool, error) {
+	m, err := app.SendPaths(ctx, targetAddr, paths, service.SendConfig{
+		Concurrency:  *concurrency,
+		RateLimitBPS: int64(*limitMB * 1024 * 1024),
+	}, func(_ context.Context, req handshake.VerifyRequest) (bool, error) {
 		return promptVerify(stdin, req)
 	})
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("\n[发送成功] %s (%s)  BLAKE3: %s\n", m.Files[0].RelPath, formatBytes(m.Files[0].Size), m.Files[0].FileHash[:16]+"...")
+	fmt.Printf("\n[发送成功] 共 %d 个文件（总大小 %s）\n", len(m.Files), formatBytes(m.TotalSize()))
 }
 
 func runTrust(args []string) {
@@ -327,12 +348,27 @@ func promptVerify(r *bufio.Reader, req handshake.VerifyRequest) (bool, error) {
 }
 
 func promptAcceptManifest(r *bufio.Reader, peerName string, m manifest.Manifest) (bool, error) {
-	f := m.Files[0]
 	fmt.Println("\n----------------------------------------")
-	fmt.Printf("收到来自 [%s] 的文件传输请求:\n", peerName)
-	fmt.Printf("  文件名: %s\n", f.RelPath)
-	fmt.Printf("  大小  : %s (%d 字节)\n", formatBytes(f.Size), f.Size)
-	fmt.Print("是否接收此文件？输入 y【接收】 / n【拒绝】: ")
+	fmt.Printf("收到来自 [%s] 的传输请求:\n", peerName)
+	if len(m.Files) == 1 {
+		f := m.Files[0]
+		fmt.Printf("  文件名: %s\n", f.RelPath)
+		fmt.Printf("  大小  : %s (%d 字节)\n", formatBytes(f.Size), f.Size)
+	} else {
+		fmt.Printf("  文件数: %d 个文件\n", len(m.Files))
+		fmt.Printf("  总大小: %s (%d 字节)\n", formatBytes(m.TotalSize()), m.TotalSize())
+		limit := len(m.Files)
+		if limit > 5 {
+			limit = 5
+		}
+		for i := 0; i < limit; i++ {
+			fmt.Printf("    - %s (%s)\n", m.Files[i].RelPath, formatBytes(m.Files[i].Size))
+		}
+		if len(m.Files) > limit {
+			fmt.Printf("    ... 及另外 %d 个文件\n", len(m.Files)-limit)
+		}
+	}
+	fmt.Print("是否接收？输入 y【接收】 / n【拒绝】: ")
 	line, err := r.ReadString('\n')
 	if err != nil {
 		return false, err
@@ -352,10 +388,10 @@ func renderEvents(ch <-chan service.Event) {
 			p := ev.Progress
 			if p.State == "completed" || time.Since(lastPrint) >= 150*time.Millisecond {
 				lastPrint = time.Now()
-				fmt.Printf("\r[%s] %s  %.1f%%  (%s / %s)  %.1f MB/s   ",
+				fmt.Printf("\r[%s] %s  %.1f%%  (%s / %s)  %.1f MB/s  [%d连接]   ",
 					p.State, p.FileName, p.Percent,
 					formatBytes(p.BytesDone), formatBytes(p.TotalBytes),
-					p.SpeedBPS/(1024*1024))
+					p.SpeedBPS/(1024*1024), p.ActiveConns)
 				if p.State == "completed" {
 					fmt.Println()
 				}

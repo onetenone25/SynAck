@@ -2,9 +2,12 @@ package protocol
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+
+	"lukechampine.com/blake3"
 
 	"synack/internal/logx"
 )
@@ -23,6 +26,8 @@ const (
 	MsgHello            uint8 = 0x01
 	MsgVerifyDecision   uint8 = 0x02
 	MsgAuthProof        uint8 = 0x03
+	MsgAttachData       uint8 = 0x04
+	MsgAttachAck        uint8 = 0x05
 	MsgManifest         uint8 = 0x10
 	MsgManifestDecision uint8 = 0x11
 	MsgOpen             uint8 = 0x12
@@ -166,6 +171,33 @@ type DonePayload struct {
 type CancelPayload struct {
 	TransferID string `json:"transfer_id"`
 	Reason     string `json:"reason,omitempty"`
+}
+
+// AttachDataPayload authenticates an extra parallel TLS 1.3 data connection to an
+// already-verified primary transfer session without reusing extra ports or bypassing verification.
+type AttachDataPayload struct {
+	TransferID string `json:"transfer_id"`
+	ConnIndex  int    `json:"conn_index"`
+	AuthMACHex string `json:"auth_mac"`
+}
+
+// AttachAckPayload acknowledges whether an extra data connection was accepted.
+type AttachAckPayload struct {
+	Accepted bool   `json:"accepted"`
+	Message  string `json:"message,omitempty"`
+}
+
+// ComputeAttachMAC binds a sub-connection to BOTH the primary verified session secret
+// and the sub-connection's own TLS 1.3 EKM, preventing hijacking or MITM injection.
+func ComputeAttachMAC(sessionSecret []byte, transferID string, connIndex int, subEKM []byte) string {
+	h := blake3.New(32, nil)
+	_, _ = h.Write([]byte("synack-attach-v1|"))
+	_, _ = h.Write(sessionSecret)
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(transferID))
+	_, _ = h.Write([]byte(fmt.Sprintf("|%d|", connIndex)))
+	_, _ = h.Write(subEKM)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // EncodeDataPayload encodes a binary DATA chunk payload: [4B file_id][8B offset][raw bytes].

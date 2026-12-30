@@ -170,3 +170,116 @@ func TestStage1Acceptance1GB(t *testing.T) {
 	t.Logf("1GB Stage 1 acceptance PASSED in %s (overall incl. manifest+TLS1.3+BLAKE3+disk = %.1f MB/s)",
 		elapsed.Round(time.Millisecond), speedMBps)
 }
+
+func TestStage2ServiceParallelResumeAndDirectory(t *testing.T) {
+	appA, err := NewApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appA.Close()
+
+	appB, err := NewApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.Close()
+
+	saveDir := t.TempDir()
+
+	// Start a persistent listener that handles multiple consecutive transfers (interrupted + resumed + directory).
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+
+	ready := make(chan string, 1)
+	go func() {
+		_, _ = appB.ListenAndReceive(srvCtx, ReceiveConfig{
+			SaveDir:      saveDir,
+			Discoverable: false,
+			Concurrency:  4,
+			OnListening: func(addr string, _ int) {
+				ready <- addr
+			},
+			Verify: func(_ context.Context, _ handshake.VerifyRequest) (bool, error) {
+				return true, nil
+			},
+			AcceptManifest: func(_ context.Context, _ string, _ manifest.Manifest) (bool, error) {
+				return true, nil
+			},
+		})
+	}()
+	addr := <-ready
+
+	// --- Test A: 64MB 4-connection parallel transfer interrupted midway, then resumed seamlessly ---
+	const size64MB int64 = 64 * 1024 * 1024
+	src := &streamVirtualSource{name: "big-resumable-64mb.bin", size: size64MB}
+
+	// Subscribe to appB progress so we cancel run 1 deterministically after ~16MB is written.
+	evB, unsubB := appB.Subscribe()
+	defer unsubB()
+
+	run1Ctx, cancelRun1 := context.WithCancel(context.Background())
+	go func() {
+		for ev := range evB {
+			if ev.Kind == EventProgress && ev.Progress != nil && ev.Progress.BytesDone >= 16*1024*1024 {
+				cancelRun1()
+				return
+			}
+		}
+	}()
+
+	// Cap Run 1 rate to 40 MB/s so mid-transfer cancellation triggers deterministically before 64MB finishes.
+	_, err = appA.SendSourceWithConfig(run1Ctx, addr, src, SendConfig{
+		Concurrency:  4,
+		RateLimitBPS: 40 * 1024 * 1024,
+	}, func(_ context.Context, _ handshake.VerifyRequest) (bool, error) {
+		return true, nil
+	})
+	if err == nil {
+		t.Fatalf("expected run 1 to abort mid-transfer")
+	}
+	// Small pause to ensure listener finishes cleaning up cancelled session before reconnect.
+	time.Sleep(150 * time.Millisecond)
+
+	// Run 2: Reconnect (now TOFU trusted!) at full speed and finish remaining chunks across 4 parallel TLS 1.3 connections.
+	sentM, err := appA.SendSourceWithConfig(context.Background(), addr, src, SendConfig{Concurrency: 4}, func(_ context.Context, _ handshake.VerifyRequest) (bool, error) {
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("run 2 resumed SendSourceWithConfig failed: %v", err)
+	}
+
+	finalPath := filepath.Join(saveDir, "big-resumable-64mb.bin")
+	info, err := os.Stat(finalPath)
+	if err != nil || info.Size() != size64MB {
+		t.Fatalf("resumed 64MB file missing or wrong size: err=%v info=%v", err, info)
+	}
+	_ = sentM
+
+	// --- Test B: Full directory tree transfer through Service ---
+	dirSrc := filepath.Join(t.TempDir(), "项目备份")
+	if err := os.MkdirAll(filepath.Join(dirSrc, "子目录"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirSrc, "说明.txt"), []byte("SynAck Stage 2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirSrc, "子目录", "data.bin"), make([]byte, 3*1024*1024+123), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dirM, err := appA.SendPaths(context.Background(), addr, []string{dirSrc}, SendConfig{Concurrency: 4}, func(_ context.Context, _ handshake.VerifyRequest) (bool, error) {
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("SendPaths directory failed: %v", err)
+	}
+	if len(dirM.Files) != 2 {
+		t.Fatalf("expected 2 files in directory manifest, got %d", len(dirM.Files))
+	}
+	for _, f := range dirM.Files {
+		dst := filepath.Join(saveDir, filepath.FromSlash(f.RelPath))
+		if _, err := os.Stat(dst); err != nil {
+			t.Fatalf("expected received directory file %s: %v", dst, err)
+		}
+	}
+}
