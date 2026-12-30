@@ -38,7 +38,13 @@ $env:GOOS = "linux"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
 & $GoExe build -trimpath -ldflags $LdFlags -o (Join-Path $Dist "synack-cli-$Version-linux-amd64") ./cmd/synack
 
 if ($WithGUI -and (Test-Path (Join-Path $RepoRoot "cmd\synack-gui"))) {
-    Write-Host "=== Building Windows amd64 Fyne GUI (requires MinGW-w64 GCC) ==="
+    Write-Host "=== Building Windows amd64 Fyne GUI ==="
+    $zigDir = "$env:USERPROFILE\tools\zig-windows-x86_64-0.14.0"
+    if (Test-Path "$zigDir\zig.exe") {
+        $env:PATH = "$zigDir;$env:PATH"
+        $env:CC = "zig cc -target x86_64-windows-gnu"
+        $env:CXX = "zig c++ -target x86_64-windows-gnu"
+    }
     $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "1"
     & $GoExe build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $Dist "synack-$Version-windows-amd64.exe") ./cmd/synack-gui
 

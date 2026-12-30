@@ -1,0 +1,282 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"synack/internal/handshake"
+	"synack/internal/i18n"
+	"synack/internal/manifest"
+	"synack/internal/service"
+	"synack/internal/transfer"
+	"synack/internal/webdrop"
+)
+
+// GUI is the Fyne presentation layer subscribing solely to service.App (Section 9 & 10).
+type GUI struct {
+	svc  *service.App
+	fapp fyne.App
+	win  fyne.Window
+	lang i18n.Lang
+
+	// Status bar & transfer progress widgets (updated via fyne.Do)
+	statusLabel  *widget.Label
+	progressBar  *widget.ProgressBar
+	progressText *widget.Label
+
+	// Active receive & transfer cancellation handles
+	mu           sync.Mutex
+	rxCancel     context.CancelFunc
+	activeCtrl   *transfer.Controller
+	webdropSrv   *webdrop.Server
+
+	// Page refresh callbacks
+	refreshFiles   func()
+	refreshTrusted func()
+	tabs           *container.AppTabs
+}
+
+// Run starts the cross-platform Fyne application window.
+// Per Section 14, startup opens zero listening sockets and emits zero network traffic.
+func Run(svc *service.App) error {
+	fapp := app.NewWithID("org.synack.transfer")
+	fapp.Settings().SetTheme(newSynackTheme())
+
+	lang := i18n.LangZH
+	if strings.EqualFold(svc.Config.Language, "en") {
+		lang = i18n.LangEN
+	}
+
+	g := &GUI{
+		svc:  svc,
+		fapp: fapp,
+		lang: lang,
+	}
+
+	win := fapp.NewWindow(g.t("app.title"))
+	win.Resize(fyne.NewSize(900, 660))
+	g.win = win
+
+	g.statusLabel = widget.NewLabel(g.t("status.idle"))
+	g.progressBar = widget.NewProgressBar()
+	g.progressBar.Hide()
+	g.progressText = widget.NewLabel("")
+	g.progressText.Hide()
+
+	g.rebuildUI()
+
+	// Desktop drag-and-drop onto window (Section 4).
+	win.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
+		if len(uris) == 0 {
+			return
+		}
+		paths := make([]string, 0, len(uris))
+		for _, u := range uris {
+			if p := u.Path(); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		if len(paths) > 0 {
+			g.promptSendDroppedPaths(paths)
+		}
+	})
+
+	// Subscribe to unified service event stream (Design Principle #3).
+	evCh, unsub := svc.Subscribe()
+	go func() {
+		for ev := range evCh {
+			e := ev
+			fyne.Do(func() {
+				g.handleEvent(e)
+			})
+		}
+	}()
+
+	win.SetOnClosed(func() {
+		unsub()
+		g.stopReceiving()
+		g.stopBrowserShare()
+	})
+
+	win.ShowAndRun()
+	return nil
+}
+
+func (g *GUI) t(key string) string {
+	return i18n.T(g.lang, key)
+}
+
+func (g *GUI) rebuildUI() {
+	devTab := container.NewTabItemWithIcon(g.t("tab.devices"), theme.ComputerIcon(), g.buildDevicesTab())
+	filesTab := container.NewTabItemWithIcon(g.t("tab.files"), theme.DocumentIcon(), g.buildFilesTab())
+	settingsTab := container.NewTabItemWithIcon(g.t("tab.settings"), theme.SettingsIcon(), g.buildSettingsTab())
+
+	tabs := container.NewAppTabs(devTab, filesTab, settingsTab)
+	// Desktop: sidebar leading navigation; Android/Mobile: bottom tabs (Section 10).
+	if fyne.CurrentDevice().IsMobile() {
+		tabs.SetTabLocation(container.TabLocationBottom)
+	} else {
+		tabs.SetTabLocation(container.TabLocationLeading)
+	}
+	tabs.OnSelected = func(item *container.TabItem) {
+		if item == filesTab && g.refreshFiles != nil {
+			g.refreshFiles()
+		}
+		if item == devTab && g.refreshTrusted != nil {
+			g.refreshTrusted()
+		}
+	}
+	g.tabs = tabs
+
+	footer := container.NewVBox(
+		widget.NewSeparator(),
+		g.progressBar,
+		g.progressText,
+		g.statusLabel,
+	)
+
+	g.win.SetTitle(g.t("app.title"))
+	g.win.SetContent(container.NewBorder(nil, footer, nil, nil, tabs))
+}
+
+func (g *GUI) handleEvent(ev service.Event) {
+	switch ev.Kind {
+	case service.EventStateChanged:
+		g.statusLabel.SetText(fmt.Sprintf("[%s] %s", ev.State, ev.Message))
+		if ev.State == service.StateCompleted || ev.State == service.StateFailed || ev.State == service.StateIdle {
+			if g.refreshFiles != nil {
+				g.refreshFiles()
+			}
+			if g.refreshTrusted != nil {
+				g.refreshTrusted()
+			}
+		}
+	case service.EventProgress:
+		if ev.Progress == nil {
+			return
+		}
+		p := ev.Progress
+		g.progressBar.Show()
+		g.progressText.Show()
+		g.progressBar.SetValue(p.Percent / 100.0)
+		g.progressText.SetText(fmt.Sprintf("[%s] %s  %.1f%%  (%.1f MB/s · %d 连接)",
+			p.State, p.FileName, p.Percent, p.SpeedBPS/(1024*1024), p.ActiveConns))
+		if p.State == "completed" {
+			g.progressBar.SetValue(1.0)
+		}
+	case service.EventError:
+		g.statusLabel.SetText("错误: " + ev.Message)
+	}
+}
+
+// showVerifyModal displays the mandatory 12-digit verification dialog (Section 10 & Hard Constraint #4).
+// Contains ONLY Confirm/Accept and Reject buttons — NO skip or "don't ask again" checkbox.
+func (g *GUI) showVerifyModal(ctx context.Context, req handshake.VerifyRequest) (bool, error) {
+	resCh := make(chan bool, 1)
+	fyne.Do(func() {
+		var body strings.Builder
+		if req.KeyChanged {
+			body.WriteString(g.t("verify.key_changed") + "\n\n")
+		}
+		body.WriteString(fmt.Sprintf("对方设备 / Peer: %s (%s)\n", req.PeerName, req.PeerFingerprint))
+		body.WriteString(fmt.Sprintf("连接地址 / Addr: %s\n\n", req.RemoteAddr))
+		body.WriteString(g.t("verify.prompt") + "\n")
+		body.WriteString("    " + req.VerificationCode)
+
+		d := dialog.NewConfirm(g.t("verify.title"), body.String(), func(ok bool) {
+			select {
+			case resCh <- ok:
+			default:
+			}
+		}, g.win)
+		d.SetConfirmText(g.t("verify.accept"))
+		d.SetDismissText(g.t("verify.reject"))
+		d.Show()
+	})
+
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case ok := <-resCh:
+		return ok, nil
+	}
+}
+
+// showOfferModal displays incoming sender name, file name/count, and size before accepting (Section 10).
+func (g *GUI) showOfferModal(ctx context.Context, peerName string, m manifest.Manifest) (bool, error) {
+	resCh := make(chan bool, 1)
+	fyne.Do(func() {
+		var body strings.Builder
+		body.WriteString(fmt.Sprintf("发送方 / Sender: %s\n", peerName))
+		if len(m.Files) == 1 {
+			body.WriteString(fmt.Sprintf("文件名 / File: %s\n", m.Files[0].RelPath))
+		} else {
+			body.WriteString(fmt.Sprintf("文件数 / Files: %d (%s ...)\n", len(m.Files), m.Files[0].RelPath))
+		}
+		body.WriteString(fmt.Sprintf("总大小 / Size: %s (%d B)", formatSize(m.TotalSize()), m.TotalSize()))
+
+		d := dialog.NewConfirm(g.t("offer.title"), body.String(), func(ok bool) {
+			select {
+			case resCh <- ok:
+			default:
+			}
+		}, g.win)
+		d.SetConfirmText(g.t("offer.accept"))
+		d.SetDismissText(g.t("offer.reject"))
+		d.Show()
+	})
+
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case ok := <-resCh:
+		return ok, nil
+	}
+}
+
+func (g *GUI) stopReceiving() {
+	g.mu.Lock()
+	cancel := g.rxCancel
+	g.rxCancel = nil
+	g.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (g *GUI) stopBrowserShare() {
+	g.mu.Lock()
+	srv := g.webdropSrv
+	g.webdropSrv = nil
+	g.mu.Unlock()
+	if srv != nil {
+		_ = srv.Stop(context.Background())
+	}
+}
+
+func formatSize(b int64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", float64(b)/gb)
+	case b >= mb:
+		return fmt.Sprintf("%.2f MB", float64(b)/mb)
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", float64(b)/kb)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
