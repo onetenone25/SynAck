@@ -15,6 +15,10 @@
 *.part.state
 *.log
 
+# Local planning & progress notes (kept locally only)
+/企划.md
+/进度.md
+
 # IDE / OS
 .DS_Store
 Thumbs.db
