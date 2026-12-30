@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 
 	"synack/internal/handshake"
 	"synack/internal/i18n"
+	"synack/internal/logx"
 	"synack/internal/manifest"
 	"synack/internal/service"
 	"synack/internal/transfer"
@@ -315,6 +317,34 @@ func (g *GUI) showOfferModal(ctx context.Context, peerName string, m manifest.Ma
 	case ok := <-resCh:
 		return ok, nil
 	}
+}
+
+func (g *GUI) showError(err error) {
+	if err == nil {
+		return
+	}
+	var ae *logx.AppError
+	if errors.As(err, &ae) && strings.TrimSpace(ae.Suggestion) != "" {
+		var body strings.Builder
+		body.WriteString(ae.Message)
+		body.WriteString("\n\n建议：\n")
+		body.WriteString(ae.Suggestion)
+		if ae.Cause != nil {
+			body.WriteString("\n\n底层详情：")
+			body.WriteString(ae.Cause.Error())
+		}
+		lbl := widget.NewLabel(body.String())
+		lbl.Wrapping = fyne.TextWrapWord
+		scroll := container.NewVScroll(lbl)
+		scroll.SetMinSize(fyne.NewSize(320, 140))
+		title := "操作失败"
+		if ae.Code != "" {
+			title = fmt.Sprintf("操作失败 (%s)", ae.Code)
+		}
+		dialog.NewCustom(title, "确定", scroll, g.win).Show()
+		return
+	}
+	dialog.ShowError(err, g.win)
 }
 
 func (g *GUI) stopReceiving() {

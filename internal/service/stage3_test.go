@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -375,4 +376,55 @@ func TestStage3NoUnsolicitedNetworkOnStartup(t *testing.T) {
 	_, _ = ctl.Write([]byte{0x01})
 	_ = ctl.Close()
 	stage3WaitFor(t, time.Second, func() bool { return atomic.LoadInt32(&packets) == 1 })
+}
+
+func TestEnhanceTUNHijackError(t *testing.T) {
+	tlsEOF := logx.NewError(logx.ErrTLSHandshakeFailed, "TLS 1.3 加密握手失败", "orig", io.EOF)
+	tlsUnexpectedEOF := logx.NewError(logx.ErrTLSHandshakeFailed, "TLS 1.3 加密握手失败", "orig", io.ErrUnexpectedEOF)
+
+	// 1. Global IPv6 + <5ms dial + TLS EOF -> MUST flag suspected TUN/VPN hijack.
+	enhanced, hijacked := enhanceTUNHijackError(tlsEOF, "[2409:8114:3c00::1]:49152", 1*time.Millisecond)
+	if !hijacked {
+		t.Fatal("expected TUN hijack detection for global IPv6 with <5ms dial and TLS EOF")
+	}
+	var ae *logx.AppError
+	if !errors.As(enhanced, &ae) {
+		t.Fatalf("expected *logx.AppError, got %T", enhanced)
+	}
+	if ae.Code != logx.ErrTLSHandshakeFailed {
+		t.Errorf("code = %q, want %q", ae.Code, logx.ErrTLSHandshakeFailed)
+	}
+	if !strings.Contains(ae.Message, "TUN") || !strings.Contains(ae.Suggestion, "Clash TUN") {
+		t.Errorf("expected actionable Clash TUN suggestion, got msg=%q sug=%q", ae.Message, ae.Suggestion)
+	}
+	if !errors.Is(enhanced, io.EOF) {
+		t.Errorf("expected enhanced error to preserve io.EOF unwrap chain")
+	}
+
+	// 2. Global IPv4 + 0ms dial + UnexpectedEOF -> MUST also trigger.
+	if _, ok := enhanceTUNHijackError(tlsUnexpectedEOF, "1.2.3.4:49152", 0); !ok {
+		t.Fatal("expected TUN hijack detection for global IPv4 with 0ms dial and ErrUnexpectedEOF")
+	}
+
+	// 3. Loopback & LAN IPs MUST NOT trigger (sub-millisecond dial is normal locally).
+	for _, addr := range []string{"127.0.0.1:49152", "[::1]:49152", "192.168.1.20:49152", "[fd00::1]:49152"} {
+		if _, ok := enhanceTUNHijackError(tlsEOF, addr, 1*time.Millisecond); ok {
+			t.Errorf("addr %q should NOT trigger TUN hijack detection", addr)
+		}
+	}
+
+	// 4. Normal remote dial latency (>= 5ms) MUST NOT trigger.
+	if _, ok := enhanceTUNHijackError(tlsEOF, "[2409:8114:3c00::1]:49152", 25*time.Millisecond); ok {
+		t.Error("dial >= 5ms should NOT trigger TUN hijack detection")
+	}
+
+	// 5. Non-EOF TLS error or non-TLS error MUST NOT trigger.
+	nonEOF := logx.NewError(logx.ErrTLSHandshakeFailed, "TLS 1.3 加密握手失败", "orig", errors.New("bad certificate"))
+	if _, ok := enhanceTUNHijackError(nonEOF, "[2409:8114:3c00::1]:49152", 1*time.Millisecond); ok {
+		t.Error("non-EOF TLS error should NOT trigger TUN hijack detection")
+	}
+	otherCode := logx.NewError(logx.ErrHandshakeProtocol, "protocol error", "orig", io.EOF)
+	if _, ok := enhanceTUNHijackError(otherCode, "[2409:8114:3c00::1]:49152", 1*time.Millisecond); ok {
+		t.Error("non-E-3001 error should NOT trigger TUN hijack detection")
+	}
 }

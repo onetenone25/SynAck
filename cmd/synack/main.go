@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"synack/internal/handshake"
+	"synack/internal/logx"
 	"synack/internal/manifest"
 	"synack/internal/netconnect"
 	"synack/internal/platform"
@@ -745,5 +747,9 @@ func runBrowserShare(ctx context.Context, args []string) {
 
 func fatal(err error) {
 	fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+	var ae *logx.AppError
+	if errors.As(err, &ae) && strings.TrimSpace(ae.Suggestion) != "" {
+		fmt.Fprintf(os.Stderr, "建议: %s\n", ae.Suggestion)
+	}
 	os.Exit(1)
 }

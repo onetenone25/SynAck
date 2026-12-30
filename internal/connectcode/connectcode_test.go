@@ -359,3 +359,62 @@ func TestParseBinaryMalformedRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBase32UnicodeAndQuoteTolerance(t *testing.T) {
+	id := mustIdentity(t)
+	c, err := Generate(id, testEndpoints(), 0, time.Minute)
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	enc, err := c.EncodeBase32()
+	if err != nil {
+		t.Fatalf("EncodeBase32 failed: %v", err)
+	}
+
+	// Simulate copy-paste from WeChat / mobile: BOM, zero-width space, full-width spaces,
+	// smart quotes, Unicode dashes, and surrounding newlines.
+	mangled := "\uFEFF  \u200B“" + strings.ReplaceAll(enc, "-", "—\u00A0") + "”\u3000\r\n"
+	parsed, err := ParseBase32(mangled, time.Now())
+	if err != nil {
+		t.Fatalf("ParseBase32(unicode/quotes) failed: %v", err)
+	}
+	if !bytes.Equal(parsed.TransferID[:], c.TransferID[:]) {
+		t.Fatalf("TransferID mismatch after tolerant parse")
+	}
+}
+
+func TestParseBase32ShortCode12Guidance(t *testing.T) {
+	cases := []string{
+		"123 456 789 012",
+		"123456789012",
+		"  123-456-789-012 \n",
+		"234 567 234 567", // all digits happen to be in Base32 2-7, must STILL be detected as 12-digit short code!
+		"１２３ ４５６ ７８９ ０１２",
+	}
+	for _, in := range cases {
+		_, err := ParseBase32(in, time.Now())
+		var ae *logx.AppError
+		if !errors.As(err, &ae) {
+			t.Fatalf("input %q: expected *logx.AppError, got %v", in, err)
+		}
+		if ae.Code != logx.ErrHandshakeProtocol {
+			t.Errorf("input %q: code = %q, want %q", in, ae.Code, logx.ErrHandshakeProtocol)
+		}
+		if !strings.Contains(ae.Message, "12 位短码") || !strings.Contains(ae.Suggestion, "Base32") {
+			t.Errorf("input %q: expected actionable 12-digit guidance, got msg=%q sug=%q", in, ae.Message, ae.Suggestion)
+		}
+	}
+}
+
+func TestParseBase32EmptyAndInvalidCharGuidance(t *testing.T) {
+	_, err := ParseBase32("  \uFEFF\n\t ", time.Now())
+	var ae *logx.AppError
+	if !errors.As(err, &ae) || ae.Code != logx.ErrHandshakeProtocol || !strings.Contains(ae.Message, "为空") {
+		t.Fatalf("empty input: expected empty connect code error, got %v", err)
+	}
+
+	_, err = ParseBase32("ABCD-中文-1234", time.Now())
+	if !errors.As(err, &ae) || ae.Code != logx.ErrHandshakeProtocol || !strings.Contains(ae.Suggestion, "Base32") {
+		t.Fatalf("invalid char input: expected Base32 suggestion, got %v", err)
+	}
+}

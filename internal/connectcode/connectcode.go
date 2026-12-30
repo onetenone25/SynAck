@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"lukechampine.com/blake3"
 
@@ -469,25 +470,107 @@ func groupBy4(s string) string {
 	return b.String()
 }
 
-// normalizeBase32 strips separators (hyphen, whitespace, padding '='), folds to
-// uppercase, and rejects any character outside the RFC 4648 Base32 alphabet.
+// normalizeBase32 strips whitespace (including Unicode spaces and zero-width
+// markers), surrounding quotes/brackets, hyphens (ASCII & Unicode dashes), and
+// padding '=', folds ASCII letters to uppercase, detects mistaken 12-digit
+// short code entry with actionable guidance, and rejects any character outside
+// the RFC 4648 Base32 alphabet.
 func normalizeBase32(text string) (string, error) {
+	trimmed := trimOuterDecorations(text)
+	if trimmed == "" {
+		return "", logx.NewError(
+			logx.ErrHandshakeProtocol,
+			"连接码为空",
+			"请点击对方屏幕上的「复制连接码」，粘贴完整的 Base32 连接码后重试",
+			nil,
+		)
+	}
+
+	if looksLikeShortCode12(trimmed) {
+		return "", logx.NewError(
+			logx.ErrHandshakeProtocol,
+			"你输入的是 12 位短码，无法直接用于建立跨网连接",
+			"12 位数字短码仅用于握手核对；跨网连接请让对方点击「复制连接码」，粘贴完整的长 Base32 连接码（形如 XXXX-XXXX-...）",
+			nil,
+		)
+	}
+
 	var b strings.Builder
-	b.Grow(len(text))
-	for i := 0; i < len(text); i++ {
-		ch := text[i]
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
 		switch {
-		case ch == '-' || ch == '=' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
+		case unicode.IsSpace(r) || isInvisibleRune(r) || isDashRune(r) || r == '=':
 			continue
-		case ch >= 'a' && ch <= 'z':
-			b.WriteByte(ch - 'a' + 'A')
-		case (ch >= 'A' && ch <= 'Z') || (ch >= '2' && ch <= '7'):
-			b.WriteByte(ch)
+		case r >= 'a' && r <= 'z':
+			b.WriteByte(byte(r - 'a' + 'A'))
+		case (r >= 'A' && r <= 'Z') || (r >= '2' && r <= '7'):
+			b.WriteByte(byte(r))
 		default:
-			return "", logx.NewError(logx.ErrHandshakeProtocol, "连接码包含无效字符", "请重新核对连接码后输入", nil)
+			return "", logx.NewError(
+				logx.ErrHandshakeProtocol,
+				"连接码包含无效字符",
+				"请确认粘贴的是完整的 Base32 连接码（仅含字母 A-Z、数字 2-7 与连字符 -），不要混入多余文字或输入 12 位短码",
+				nil,
+			)
 		}
 	}
+	if b.Len() == 0 {
+		return "", logx.NewError(
+			logx.ErrHandshakeProtocol,
+			"连接码为空",
+			"请点击对方屏幕上的「复制连接码」，粘贴完整的 Base32 连接码后重试",
+			nil,
+		)
+	}
 	return b.String(), nil
+}
+
+func trimOuterDecorations(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		if unicode.IsSpace(r) || isInvisibleRune(r) {
+			return true
+		}
+		switch r {
+		case '"', '\'', '`', '“', '”', '‘', '’', '「', '」':
+			return true
+		}
+		return false
+	})
+}
+
+func isInvisibleRune(r rune) bool {
+	switch r {
+	case '\uFEFF', '\u200B', '\u200C', '\u200D', '\u2060':
+		return true
+	default:
+		return false
+	}
+}
+
+func isDashRune(r rune) bool {
+	switch r {
+	case '-', '‐', '‑', '–', '—', '－':
+		return true
+	default:
+		return false
+	}
+}
+
+// looksLikeShortCode12 returns true when s (ignoring spaces, invisible chars,
+// and dashes) consists of exactly 12 ASCII or full-width digits.
+func looksLikeShortCode12(s string) bool {
+	digits := 0
+	for _, r := range s {
+		if unicode.IsSpace(r) || isInvisibleRune(r) || isDashRune(r) {
+			continue
+		}
+		if (r >= '0' && r <= '9') || (r >= '０' && r <= '９') {
+			digits++
+			continue
+		}
+		return false
+	}
+	return digits == 12
 }
 
 func malformedErr() *logx.AppError {

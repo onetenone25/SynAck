@@ -56,7 +56,14 @@ if ($WithGUI -and (Test-Path (Join-Path $RepoRoot "cmd\synack-gui"))) {
     Copy-Item "LICENSE","README.md","THIRD-PARTY-NOTICES.md" $PortDir -Force
     $ZipOut = Join-Path $Dist "synack-$Version-windows-amd64-portable.zip"
     if (Test-Path $ZipOut) { Remove-Item $ZipOut -Force }
-    Compress-Archive -Path "$PortDir\*" -DestinationPath $ZipOut
+    $CleanPortableFiles = @(
+        (Join-Path $PortDir "synack.exe"),
+        (Join-Path $PortDir "portable.flag"),
+        (Join-Path $PortDir "LICENSE"),
+        (Join-Path $PortDir "README.md"),
+        (Join-Path $PortDir "THIRD-PARTY-NOTICES.md")
+    )
+    Compress-Archive -Path $CleanPortableFiles -DestinationPath $ZipOut
     Write-Host "Portable package created: $ZipOut"
 
     # Build Windows installer if Inno Setup (ISCC.exe) is installed

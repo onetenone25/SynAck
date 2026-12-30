@@ -71,10 +71,11 @@ type DialReport struct {
 // DialResult is the outcome of DialWithLadder. On failure Conn is nil but Report
 // is always populated, and a non-nil *logx.AppError (E-2004) is returned.
 type DialResult struct {
-	Conn   net.Conn
-	Tier   Tier
-	Addr   string
-	Report DialReport
+	Conn         net.Conn
+	Tier         Tier
+	Addr         string
+	DialDuration time.Duration
+	Report       DialReport
 }
 
 // DialRequest describes an outbound connection attempt across all four tiers.
@@ -146,6 +147,7 @@ func DialWithLadder(ctx context.Context, req DialRequest) (*DialResult, error) {
 			res.Conn = conn
 			res.Tier = c.Tier
 			res.Addr = c.Addr
+			res.DialDuration = rec.Duration
 			return res, nil
 		}
 		if conn != nil {

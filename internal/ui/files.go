@@ -7,7 +7,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -59,13 +58,13 @@ func (g *GUI) buildFilesTab() fyne.CanvasObject {
 					}
 				}
 				if err := openLocalPath(localPath, uri, rec.FileName); err != nil {
-					dialog.ShowError(err, g.win)
+					g.showError(err)
 				}
 			})
 			locateBtn := widget.NewButton(g.t("files.locate"), func() {
 				if rec.LocalPath != "" || runtime.GOOS == "android" {
 					if err := revealInFolder(rec.LocalPath); err != nil {
-						dialog.ShowError(err, g.win)
+						g.showError(err)
 					}
 				}
 			})

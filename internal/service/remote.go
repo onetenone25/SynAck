@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -19,6 +21,11 @@ import (
 	"synack/internal/protocol"
 	"synack/internal/transfer"
 )
+
+// tunHijackDialThreshold is the upper bound of TCP connect latency for a global
+// (non-LAN) endpoint that strongly indicates a local TUN/VPN proxy accepted the
+// TCP SYN locally before later dropping the TLS 1.3 handshake with EOF.
+const tunHijackDialThreshold = 5 * time.Millisecond
 
 // remoteCapabilities are the capability bits a remote listener advertises and a
 // connect-code connector asserts: single file, resume, and directory transfer.
@@ -140,7 +147,7 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 		return manifest.Manifest{}, &dialRes.Report, err
 	}
 
-	hs, err := a.handshakeRemote(ctx, dialRes.Conn, verifyFn)
+	hs, err := a.handshakeRemote(ctx, dialRes.Conn, dialRes.Addr, dialRes.DialDuration, verifyFn)
 	if err != nil {
 		return manifest.Manifest{}, &dialRes.Report, err
 	}
@@ -179,7 +186,7 @@ func (a *App) STUNCheck(ctx context.Context, servers []string) (netconnect.NATPr
 // handshakeRemote performs the connector-side handshake with IsLAN forced to
 // false so manual 12-digit verification is ALWAYS required for Connect Code
 // connections, even for peers already in the TrustStore (Section 6).
-func (a *App) handshakeRemote(ctx context.Context, conn net.Conn, verifyFn handshake.VerifyFunc) (*handshake.Result, error) {
+func (a *App) handshakeRemote(ctx context.Context, conn net.Conn, dialAddr string, dialDuration time.Duration, verifyFn handshake.VerifyFunc) (*handshake.Result, error) {
 	a.setState(StateConnected, fmt.Sprintf("已连接 %s", conn.RemoteAddr()))
 	a.setState(StateHandshaking, "正在进行 TLS 1.3 与身份握手")
 	wrappedVerify := func(vctx context.Context, req handshake.VerifyRequest) (bool, error) {
@@ -197,11 +204,61 @@ func (a *App) handshakeRemote(ctx context.Context, conn net.Conn, verifyFn hands
 	})
 	if err != nil {
 		_ = conn.Close()
+		if enhanced, hijacked := enhanceTUNHijackError(err, dialAddr, dialDuration); hijacked {
+			err = enhanced
+			a.Logger.Warn("service", logx.ErrTLSHandshakeFailed, "suspected local TUN/VPN proxy hijack on remote TLS handshake", map[string]any{
+				"remote_addr":          dialAddr,
+				"dial_duration_ms":     dialDuration.Milliseconds(),
+				"suspected_tun_hijack": true,
+			})
+		}
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
 		return nil, err
 	}
 	return hs, nil
+}
+
+// enhanceTUNHijackError detects the signature of a local TUN / transparent VPN
+// proxy (such as Clash Meta TUN) hijacking a remote TCP connection: TCP connect
+// to a global (non-LAN, non-loopback) IP completes in < 5ms locally, then the
+// subsequent TLS 1.3 handshake fails with EOF.
+func enhanceTUNHijackError(err error, remoteAddr string, dialDuration time.Duration) (error, bool) {
+	if err == nil || dialDuration < 0 || dialDuration >= tunHijackDialThreshold {
+		return err, false
+	}
+	var ae *logx.AppError
+	if !errors.As(err, &ae) || ae.Code != logx.ErrTLSHandshakeFailed {
+		return err, false
+	}
+	if !isEOFError(err) {
+		return err, false
+	}
+	host, _, splitErr := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if splitErr != nil {
+		return err, false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || platform.IsLANIP(ip) {
+		return err, false
+	}
+	enhanced := logx.NewError(
+		logx.ErrTLSHandshakeFailed,
+		"TLS 1.3 加密握手失败（疑似被本地 TUN/VPN 代理劫持）",
+		"检测到公网目标在极短时间（<5ms）内建连但随后断开（EOF），通常是 Clash TUN / VPN 虚拟网卡劫持了直连流量。请暂时关闭电脑 Clash TUN 模式或手机 VPN，或在代理规则中将对方 IPv6 设为直连（DIRECT）后重试。",
+		ae.Cause,
+	)
+	return enhanced, true
+}
+
+func isEOFError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return strings.Contains(err.Error(), "EOF")
 }
 
 // sendPathsOverHandshake shares the established verified connection/session to

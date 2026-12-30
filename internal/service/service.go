@@ -677,7 +677,9 @@ func (a *App) dialAndHandshake(ctx context.Context, targetAddr string, verifyFn 
 	a.setState(StateConnected, fmt.Sprintf("正在连接 %s", targetAddr))
 
 	dialer := &net.Dialer{Timeout: handshake.DefaultConnectTimeout}
+	dialStart := time.Now()
 	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+	dialDuration := time.Since(dialStart)
 	if err != nil {
 		appErr := logx.NewError(
 			logx.ErrConnectFailed,
@@ -711,6 +713,14 @@ func (a *App) dialAndHandshake(ctx context.Context, targetAddr string, verifyFn 
 	})
 	if err != nil {
 		_ = conn.Close()
+		if enhanced, hijacked := enhanceTUNHijackError(err, targetAddr, dialDuration); hijacked {
+			err = enhanced
+			a.Logger.Warn("service", logx.ErrTLSHandshakeFailed, "suspected local TUN/VPN proxy hijack on direct TLS handshake", map[string]any{
+				"remote_addr":          targetAddr,
+				"dial_duration_ms":     dialDuration.Milliseconds(),
+				"suspected_tun_hijack": true,
+			})
+		}
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
 		return nil, err

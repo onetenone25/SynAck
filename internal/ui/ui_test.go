@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	"synack/internal/handshake"
 	"synack/internal/i18n"
+	"synack/internal/logx"
 	"synack/internal/manifest"
 	"synack/internal/service"
 	"synack/internal/transfer"
@@ -309,5 +311,53 @@ func TestFormatSize(t *testing.T) {
 		if got := formatSize(tc.in); got != tc.want {
 			t.Errorf("formatSize(%d) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestIsDirectHostPort(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"192.168.1.20:49152", true},
+		{"[2409:8114::1]:49152", true},
+		{"  127.0.0.1:8080  ", true},
+		{"ABCD-EFGH-IJKL-MNOP", false},
+		{"123 456 789 012", false},
+		{"连接码: ABCD-EFGH", false},
+		{"192.168.1.20:99999", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isDirectHostPort(tc.in); got != tc.want {
+			t.Errorf("isDirectHostPort(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestGUIShowErrorDisplaysSuggestion(t *testing.T) {
+	g := newTestGUI(t, i18n.LangZH)
+	appErr := logx.NewError(
+		logx.ErrTLSHandshakeFailed,
+		"TLS 1.3 加密握手失败（疑似被本地 TUN/VPN 代理劫持）",
+		"请暂时关闭电脑 Clash TUN 模式后重试",
+		io.EOF,
+	)
+	g.showError(appErr)
+
+	top := waitForTopOverlay(t, g.win)
+	var sawMsg, sawSuggestion bool
+	walkOverlayObjects(top, func(obj fyne.CanvasObject) {
+		if lbl, ok := obj.(*widget.Label); ok {
+			if strings.Contains(lbl.Text, "TUN/VPN") {
+				sawMsg = true
+			}
+			if strings.Contains(lbl.Text, "Clash TUN") {
+				sawSuggestion = true
+			}
+		}
+	})
+	if !sawMsg || !sawSuggestion {
+		t.Fatalf("showError dialog missing details: sawMsg=%v sawSuggestion=%v", sawMsg, sawSuggestion)
 	}
 }

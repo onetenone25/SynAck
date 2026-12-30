@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"image/png"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,7 +155,7 @@ func (g *GUI) buildDevicesTab() fyne.CanvasObject {
 
 	// Manual / Remote Connect Code send panel
 	targetInput := widget.NewEntry()
-	targetInput.SetPlaceHolder("粘贴 Base32 连接码 或 输入 IP:端口 (如 192.168.1.20:49152)")
+	targetInput.SetPlaceHolder("粘贴完整 Base32 连接码 或 输入 IP:端口 (如 192.168.1.20:49152)")
 	bypassStunCheck := widget.NewCheck("绕过 STUN（纯直连）", nil)
 
 	sendFileBtn := widget.NewButton(g.t("devices.send_file"), func() {
@@ -311,7 +313,7 @@ func (g *GUI) startReceiveSession(discoverable, remote bool, onReady func(tcpPor
 		})
 		if err != nil && ctx.Err() == nil {
 			fyne.Do(func() {
-				dialog.ShowError(err, g.win)
+				g.showError(err)
 			})
 		}
 	}()
@@ -354,12 +356,13 @@ func (g *GUI) promptSendDroppedPaths(paths []string) {
 }
 
 func (g *GUI) sendPathsAsync(target string, paths []string, bypassSTUN bool) {
+	target = strings.TrimSpace(target)
 	ctrl := transfer.NewController()
 	g.mu.Lock()
 	g.activeCtrl = ctrl
 	g.mu.Unlock()
 
-	isDirectAddr := strings.Contains(target, ":")
+	isDirectAddr := isDirectHostPort(target)
 	go func() {
 		var err error
 		if isDirectAddr {
@@ -374,7 +377,7 @@ func (g *GUI) sendPathsAsync(target string, paths []string, bypassSTUN bool) {
 		}
 		fyne.Do(func() {
 			if err != nil {
-				dialog.ShowError(err, g.win)
+				g.showError(err)
 			} else {
 				dialog.ShowInformation("传输完成", "文件已通过 BLAKE3 完整校验并送达对方。", g.win)
 			}
@@ -383,6 +386,22 @@ func (g *GUI) sendPathsAsync(target string, paths []string, bypassSTUN bool) {
 			}
 		})
 	}()
+}
+
+// isDirectHostPort reports whether target is a valid host:port TCP endpoint
+// (IPv4:port, [IPv6]:port, or hostname:port with numeric port 1-65535), rather
+// than a Base32 Connect Code or pasted text containing a stray colon.
+func isDirectHostPort(target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
 }
 
 // Keep discovery imported cleanly for future live peer updates.

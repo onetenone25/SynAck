@@ -95,7 +95,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 			g.lang = i18n.LangZH
 		}
 		if err := g.svc.SaveConfig(updated); err != nil {
-			dialog.ShowError(err, g.win)
+			g.showError(err)
 			return
 		}
 		g.rebuildUI()
@@ -119,7 +119,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 			g.stopBrowserShare()
 			srv, serr := g.svc.StartBrowserShare(p, 0)
 			if serr != nil {
-				dialog.ShowError(serr, g.win)
+				g.showError(serr)
 				return
 			}
 			g.mu.Lock()
@@ -147,7 +147,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 	exportDiagBtn := widget.NewButton(g.t("settings.export_diag"), func() {
 		out, err := g.svc.ExportDiagnostics("")
 		if err != nil {
-			dialog.ShowError(err, g.win)
+			g.showError(err)
 			return
 		}
 		g.win.Clipboard().SetContent(out)
@@ -165,7 +165,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 			info, err := g.svc.CheckForUpdate(context.Background(), "")
 			fyne.Do(func() {
 				if err != nil {
-					dialog.ShowError(err, g.win)
+					g.showError(err)
 					return
 				}
 				if info.HasUpdate {
