@@ -213,6 +213,7 @@ func (a *App) sendPathsOverHandshake(ctx context.Context, hs *handshake.Result, 
 		conc = a.Config.Concurrency
 	}
 
+	start := time.Now()
 	a.setState(StateTransferring, fmt.Sprintf("开始向 %s 发送 %d 个路径", hs.PeerName, len(paths)))
 	m, err := transfer.SendPaths(ctx, hs.Channel, paths, transfer.SendOptions{
 		Concurrency:   conc,
@@ -225,6 +226,11 @@ func (a *App) sendPathsOverHandshake(ctx context.Context, hs *handshake.Result, 
 			a.emit(Event{Time: time.Now(), Kind: EventProgress, State: StateTransferring, Progress: &cp})
 		},
 	})
+	firstPath := ""
+	if len(paths) > 0 {
+		firstPath = paths[0]
+	}
+	a.recordSendHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, m, firstPath, time.Since(start), err)
 	if err != nil {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")

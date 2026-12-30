@@ -69,13 +69,14 @@ type attachedSession struct {
 // App is the Service Layer coordinator (Section 9).
 // UI / CLI layers interact exclusively with App and never touch network/crypto internals directly.
 type App struct {
-	Paths       platform.DataPaths
-	ConfigStore *store.ConfigStore
-	Config      store.Config
-	Identity    *crypto.Identity
-	TrustStore  *store.TrustStore
-	RateLimiter *handshake.RateLimiter
-	Logger      *logx.Logger
+	Paths        platform.DataPaths
+	ConfigStore  *store.ConfigStore
+	Config       store.Config
+	Identity     *crypto.Identity
+	TrustStore   *store.TrustStore
+	HistoryStore *store.HistoryStore
+	RateLimiter  *handshake.RateLimiter
+	Logger       *logx.Logger
 
 	mu          sync.RWMutex
 	state       State
@@ -121,6 +122,12 @@ func NewApp(dataDirOverride string) (*App, error) {
 		return nil, err
 	}
 
+	historyStore, err := store.OpenHistoryStore(paths.ConfigDir)
+	if err != nil {
+		_ = logger.Close()
+		return nil, err
+	}
+
 	logger.Info("service", "SynAck initialized", map[string]any{
 		"app_version":      version.AppVersion,
 		"protocol_version": version.ProtocolVersion,
@@ -135,16 +142,17 @@ func NewApp(dataDirOverride string) (*App, error) {
 	})
 
 	return &App{
-		Paths:       paths,
-		ConfigStore: cfgStore,
-		Config:      cfg,
-		Identity:    identity,
-		TrustStore:  trustStore,
-		RateLimiter: handshake.NewRateLimiter(),
-		Logger:      logger,
-		state:       StateIdle,
-		subscribers: make(map[int]chan Event),
-		sessions:    make(map[string]*attachedSession),
+		Paths:        paths,
+		ConfigStore:  cfgStore,
+		Config:       cfg,
+		Identity:     identity,
+		TrustStore:   trustStore,
+		HistoryStore: historyStore,
+		RateLimiter:  handshake.NewRateLimiter(),
+		Logger:       logger,
+		state:        StateIdle,
+		subscribers:  make(map[int]chan Event),
+		sessions:     make(map[string]*attachedSession),
 	}, nil
 }
 
@@ -449,10 +457,12 @@ func (a *App) dispatchIncomingConn(
 		},
 	})
 	if err != nil {
+		a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, nil, err)
 		a.setState(StateFailed, err.Error())
 		return nil, true, err
 	}
 
+	a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, res, nil)
 	a.setState(StateCompleted, fmt.Sprintf("接收完成: %s", res.SavedPath))
 	return res, true, nil
 }
@@ -558,6 +568,7 @@ func (a *App) SendPaths(ctx context.Context, targetAddr string, paths []string, 
 		conc = a.Config.Concurrency
 	}
 
+	start := time.Now()
 	a.setState(StateTransferring, fmt.Sprintf("开始向 %s 发送 %d 个路径", hs.PeerName, len(paths)))
 	m, err := transfer.SendPaths(ctx, hs.Channel, paths, transfer.SendOptions{
 		Concurrency:   conc,
@@ -570,6 +581,11 @@ func (a *App) SendPaths(ctx context.Context, targetAddr string, paths []string, 
 			a.emit(Event{Time: time.Now(), Kind: EventProgress, State: StateTransferring, Progress: &cp})
 		},
 	})
+	firstPath := ""
+	if len(paths) > 0 {
+		firstPath = paths[0]
+	}
+	a.recordSendHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, m, firstPath, time.Since(start), err)
 	if err != nil {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")

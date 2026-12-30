@@ -46,6 +46,14 @@ func main() {
 		runStunCheck(ctx, args)
 	case "trust":
 		runTrust(args)
+	case "history":
+		runHistory(args)
+	case "diag":
+		runDiag(args)
+	case "check-update":
+		runCheckUpdate(ctx, args)
+	case "share":
+		runBrowserShare(ctx, args)
 	case "version", "-v", "--version":
 		fmt.Printf("%s %s (协议 %s)\n", version.AppName, version.AppVersion, version.ProtocolVersion)
 	case "help", "-h", "--help":
@@ -58,7 +66,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Printf(`握手 SynAck %s（阶段 1 · 局域网 MVP）
+	fmt.Printf(`握手 SynAck %s
 跨平台加密直连文件传输工具（GPL-3.0 · 零自建服务器 · 永不跳过验证）
 
 用法:
@@ -90,6 +98,11 @@ func printUsage() {
   synack trust list                        查看已信任设备列表（TOFU）
   synack trust rename <设备ID> <新名称>    重命名已信任设备
   synack trust remove <设备ID>             移除已信任设备（撤销信任）
+  synack history list | clear              查看或清空传输记录
+  synack diag export [--out <zip路径>]     一键导出诊断包（含日志/IPv6/配置，绝不含私钥）
+  synack diag mark "<备注>"                在日志中插入「开始复现」时间戳标记
+  synack check-update                      手动检查 GitHub Releases 最新版本（仅点击/运行才联网）
+  synack share <文件路径> [--port <端口>]  浏览器接收备选入口（一次性随机口令链接，Ctrl+C 即停）
 `, version.AppVersion)
 }
 
@@ -581,6 +594,153 @@ func formatBytes(b int64) string {
 	default:
 		return fmt.Sprintf("%d B", b)
 	}
+}
+
+func runHistory(args []string) {
+	if len(args) == 0 {
+		fmt.Println("用法: synack history list | clear")
+		return
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("history", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "自定义数据目录")
+	_ = fs.Parse(args[1:])
+
+	app, err := service.NewApp(*dataDir)
+	if err != nil {
+		fatal(err)
+	}
+	defer app.Close()
+
+	switch action {
+	case "list":
+		recs := app.HistoryStore.List()
+		if len(recs) == 0 {
+			fmt.Println("暂无传输记录。")
+			return
+		}
+		fmt.Printf("传输记录 (%d 条):\n", len(recs))
+		for _, r := range recs {
+			dirLabel := "接收"
+			if r.Direction == "send" {
+				dirLabel = "发送"
+			}
+			fmt.Printf("  - [%s][%s] %s | 对方: %s | %s (%s) | %s\n",
+				r.Timestamp.Local().Format("2006-01-02 15:04:05"),
+				dirLabel, r.Status, r.PeerName, r.FileName, formatBytes(r.Size), r.LocalPath)
+		}
+	case "clear":
+		if err := app.HistoryStore.Clear(); err != nil {
+			fatal(err)
+		}
+		fmt.Println("已清空所有传输记录。")
+	default:
+		fatal(fmt.Errorf("未知 history 子命令: %s", action))
+	}
+}
+
+func runDiag(args []string) {
+	if len(args) == 0 {
+		fmt.Println("用法: synack diag export [--out <路径.zip>]  |  synack diag mark \"<备注>\"")
+		return
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("diag", flag.ExitOnError)
+	outPath := fs.String("out", "", "输出诊断包 zip 路径")
+	dataDir := fs.String("data-dir", "", "自定义数据目录")
+	_ = fs.Parse(args[1:])
+
+	app, err := service.NewApp(*dataDir)
+	if err != nil {
+		fatal(err)
+	}
+	defer app.Close()
+
+	switch action {
+	case "export":
+		p, err := app.ExportDiagnostics(*outPath)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("诊断包已导出（不含私钥与文件内容）:\n  %s\n", p)
+	case "mark":
+		note := strings.Join(fs.Args(), " ")
+		if note == "" {
+			note = "user repro mark"
+		}
+		app.MarkRepro(note)
+		fmt.Printf("已在日志中写入「开始复现」标记: %s\n", note)
+	default:
+		fatal(fmt.Errorf("未知 diag 子命令: %s", action))
+	}
+}
+
+func runCheckUpdate(ctx context.Context, args []string) {
+	fs := flag.NewFlagSet("check-update", flag.ExitOnError)
+	apiURL := fs.String("api", "", "自定义 Releases API 地址")
+	dataDir := fs.String("data-dir", "", "自定义数据目录")
+	_ = fs.Parse(args)
+
+	app, err := service.NewApp(*dataDir)
+	if err != nil {
+		fatal(err)
+	}
+	defer app.Close()
+
+	fmt.Println("正在联网检查最新版本（仅在本次手动调用时产生外联）...")
+	info, err := app.CheckForUpdate(ctx, *apiURL)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Printf("当前版本: %s\n最新版本: %s\n", info.CurrentVersion, info.LatestVersion)
+	if info.HasUpdate {
+		fmt.Printf("发现新版本！下载地址: %s\n", info.DownloadURL)
+		if info.ReleaseNotes != "" {
+			fmt.Printf("更新说明:\n%s\n", info.ReleaseNotes)
+		}
+	} else {
+		fmt.Println("当前已是最新版本。")
+	}
+}
+
+func runBrowserShare(ctx context.Context, args []string) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fatal(fmt.Errorf("用法: synack share <文件路径> [--port <端口>]"))
+	}
+	filePath := args[0]
+	fs := flag.NewFlagSet("share", flag.ExitOnError)
+	port := fs.Int("port", 0, "监听端口（默认自动选择）")
+	dataDir := fs.String("data-dir", "", "自定义数据目录")
+	_ = fs.Parse(args[1:])
+
+	app, err := service.NewApp(*dataDir)
+	if err != nil {
+		fatal(err)
+	}
+	defer app.Close()
+
+	if !app.Config.BrowserReceive {
+		fatal(fmt.Errorf("设置中已关闭浏览器接收（browser_receive=false）"))
+	}
+
+	srv, err := app.StartBrowserShare(filePath, *port)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Println("=== 浏览器接收备选入口已开启 ===")
+	fmt.Printf("本机测试链接: %s\n", srv.ShareURL("127.0.0.1"))
+	if addrs, err := platform.EnumerateLocalAddresses(); err == nil {
+		for _, a := range addrs {
+			if !a.IsVirtual && !a.IsIPv6 {
+				fmt.Printf("局域网链接  : %s\n", srv.ShareURL(a.IP.String()))
+			}
+		}
+	}
+	fmt.Println("按 Ctrl+C 立即停止分享并使链接失效...")
+	<-ctx.Done()
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.Stop(stopCtx)
 }
 
 func fatal(err error) {
