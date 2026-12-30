@@ -40,6 +40,10 @@ func ResolveDataPaths(overrideDir string) (DataPaths, error) {
 		return DataPaths{ConfigDir: cfg, LogDir: logs, Portable: true}, nil
 	}
 
+	if runtime.GOOS == "android" {
+		return resolveAndroidDataPaths(os.Getenv("FILESDIR"), os.Getenv("TMPDIR"))
+	}
+
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		portableData := filepath.Join(exeDir, "data")
@@ -89,8 +93,36 @@ func ResolveDataPaths(overrideDir string) (DataPaths, error) {
 	return DataPaths{ConfigDir: cfgDir, LogDir: logDir, Portable: false}, nil
 }
 
-// DefaultDownloadDir returns the user's Downloads/SynAck directory.
+func resolveAndroidDataPaths(filesDir, tmpDir string) (DataPaths, error) {
+	base := strings.TrimSpace(filesDir)
+	if base == "" {
+		base = strings.TrimSpace(tmpDir)
+	}
+	if base == "" {
+		base = os.TempDir()
+	}
+	cfgDir := filepath.Join(base, "synack")
+	logDir := filepath.Join(cfgDir, "logs")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		return DataPaths{}, err
+	}
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return DataPaths{}, err
+	}
+	return DataPaths{ConfigDir: cfgDir, LogDir: logDir, Portable: false}, nil
+}
+
+// DefaultDownloadDir returns the user's Downloads/SynAck directory (or app private
+// Downloads folder on Android where HOME is unset and rootfs is read-only).
 func DefaultDownloadDir() string {
+	if runtime.GOOS == "android" {
+		if base := strings.TrimSpace(os.Getenv("FILESDIR")); base != "" {
+			return filepath.Join(base, "Downloads")
+		}
+		if base := strings.TrimSpace(os.Getenv("TMPDIR")); base != "" {
+			return filepath.Join(base, "Downloads")
+		}
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return "SynAckDownloads"

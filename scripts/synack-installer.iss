@@ -73,20 +73,23 @@ Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""SynAck""
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
+  FyneDir: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     DataDir := ExpandConstant('{userappdata}\SynAck');
-    if DirExists(DataDir) then
+    FyneDir := ExpandConstant('{userappdata}\fyne\org.synack.transfer');
+    if DirExists(DataDir) or DirExists(FyneDir) then
     begin
       if MsgBox(
-        '是否同时删除 握手 SynAck 的配置、已信任设备列表与日志？' + #13#10 +
-        'Delete SynAck configuration, trusted devices, and logs?' + #13#10#13#10 +
+        '是否同时删除 握手 SynAck 的配置、已信任设备列表、界面偏好与日志？' + #13#10 +
+        'Delete SynAck configuration, trusted devices, UI preferences, and logs?' + #13#10#13#10 +
         DataDir + #13#10 +
         '（注意：已接收保存的文件不会被删除 / Received files will NOT be deleted.）',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        DelTree(DataDir, True, True, True);
+        if DirExists(DataDir) then DelTree(DataDir, True, True, True);
+        if DirExists(FyneDir) then DelTree(FyneDir, True, True, True);
       end;
     end;
   end;

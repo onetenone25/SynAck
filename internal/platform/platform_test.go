@@ -444,6 +444,30 @@ func TestIsVirtualInterface(t *testing.T) {
 	}
 }
 
+func TestResolveAndroidDataPaths(t *testing.T) {
+	filesDir := t.TempDir()
+	dp, err := resolveAndroidDataPaths(filesDir, "")
+	if err != nil {
+		t.Fatalf("resolveAndroidDataPaths failed: %v", err)
+	}
+	if dp.Portable {
+		t.Error("Android data paths should not be marked portable")
+	}
+	if !statExists(dp.ConfigDir) || !statExists(dp.LogDir) {
+		t.Fatalf("Android config/log dirs were not created: %+v", dp)
+	}
+
+	// Fallback to tmpDir when FILESDIR is empty.
+	tmpDir := t.TempDir()
+	dp2, err := resolveAndroidDataPaths("", tmpDir)
+	if err != nil {
+		t.Fatalf("resolveAndroidDataPaths fallback failed: %v", err)
+	}
+	if !statExists(dp2.ConfigDir) || !statExists(dp2.LogDir) {
+		t.Fatalf("Android fallback dirs were not created: %+v", dp2)
+	}
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
