@@ -13,7 +13,7 @@ func TestCheckForUpdateDetectsNewerVersion(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"tag_name": "v1.2.0",
 			"body": "支持跨平台图形界面与新特性",
-			"html_url": "https://github.com/synack-transfer/synack/releases/tag/v1.2.0",
+			"html_url": "https://github.com/onetenone25/SynAck/releases/tag/v1.2.0",
 			"published_at": "2026-12-30T12:00:00Z"
 		}`))
 	}))

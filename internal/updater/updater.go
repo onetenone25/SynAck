@@ -13,7 +13,7 @@ import (
 
 // DefaultReleasesURL is the GitHub Releases API endpoint queried ONLY when the
 // user explicitly clicks "检查更新" (Hard Constraint #7 & Section 13).
-const DefaultReleasesURL = "https://api.github.com/repos/synack-transfer/synack/releases/latest"
+const DefaultReleasesURL = "https://api.github.com/repos/onetenone25/SynAck/releases/latest"
 
 // ReleaseInfo holds parsed latest-release metadata returned to the user.
 type ReleaseInfo struct {
