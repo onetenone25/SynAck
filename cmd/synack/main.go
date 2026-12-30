@@ -14,6 +14,7 @@ import (
 
 	"synack/internal/handshake"
 	"synack/internal/manifest"
+	"synack/internal/netconnect"
 	"synack/internal/platform"
 	"synack/internal/service"
 	"synack/internal/version"
@@ -41,6 +42,8 @@ func main() {
 		runSend(ctx, args)
 	case "scan":
 		runScan(ctx, args)
+	case "stun-check":
+		runStunCheck(ctx, args)
 	case "trust":
 		runTrust(args)
 	case "version", "-v", "--version":
@@ -62,6 +65,9 @@ func printUsage() {
   synack info                              查看本机身份、局域网/IPv6 地址与数据目录（不联网）
   synack receive [选项]                    开启接收模式，等待对方握手并传输文件/文件夹
       --discoverable                       开启局域网可被发现广播（默认关闭）
+      --remote                             异地接收模式：生成连接码并强制每次人工 12 位验证
+      --bypass-stun                        完全禁用 STUN（零 STUN 报文）
+      --stun <host:port>                   指定 STUN 服务器（逗号分隔多个）
       --port <端口>                        指定监听端口（默认 0 = 在 49152-65535 自动选取）
       --concurrency <2-8>                  并发连接数（默认 4）
       --limit-mb <MB/s>                    限速（默认 0 = 不限速）
@@ -69,8 +75,14 @@ func printUsage() {
       --data-dir <目录>                    指定独立数据目录（便携/同机双实例测试用）
   synack scan [选项]                       扫描局域网内已开启「可被发现」的设备
       --timeout <时长>                     扫描时长（默认 4s）
-  synack send <文件或文件夹...> [选项]     发送单个/多个文件或整个文件夹给局域网设备
+  synack stun-check [选项]                 显式触发一次 STUN/NAT 探测（绝不自动运行）
+      --stun <host:port>                   指定 STUN 服务器（逗号分隔多个）
+      --data-dir <目录>                    指定独立数据目录
+  synack send <文件或文件夹...> [选项]     发送单个/多个文件或整个文件夹给设备
       --to <IP:端口>                       直接指定接收端地址（如 192.168.1.20:49152）
+      --code <Base32连接码>                异地连接码（IPv6 优先阶梯 + 降级兜底）
+      --manual <IP:端口>                   手动地址+端口（第 4 级兜底，配合 --code）
+      --bypass-stun                        完全禁用 STUN（零 STUN 报文）
       --scan                               先扫描局域网设备再选择发送目标
       --concurrency <2-8>                  并发连接数（默认 4）
       --limit-mb <MB/s>                    限速（默认 0 = 不限速）
@@ -101,6 +113,15 @@ func runInfo(args []string) {
 	fmt.Printf("保存目录: %s\n", app.Config.SaveDir)
 	fmt.Printf("已信任数: %d\n", len(app.TrustStore.List()))
 
+	st := platform.InspectIPv6Status()
+	fmt.Printf("IPv6 就绪: %s\n", st.Summary)
+	if len(st.GlobalIPv6Addrs) > 0 {
+		fmt.Printf("  公网 IPv6: %s\n", strings.Join(st.GlobalIPv6Addrs, ", "))
+	}
+	if len(st.LANIPv4Addrs) > 0 {
+		fmt.Printf("  局域网 IPv4: %s\n", strings.Join(st.LANIPv4Addrs, ", "))
+	}
+
 	addrs, err := platform.EnumerateLocalAddresses()
 	if err == nil && len(addrs) > 0 {
 		fmt.Println("本机可用地址（本地枚举，未联网）:")
@@ -110,7 +131,10 @@ func runInfo(args []string) {
 				kind = "IPv6"
 			}
 			scope := "局域网"
-			if a.IsGlobal {
+			switch {
+			case a.IsVirtual:
+				scope = "虚拟网卡"
+			case a.IsGlobal:
 				scope = "公网"
 			}
 			fmt.Printf("  - [%s/%s] %s (%s)\n", kind, scope, a.IP.String(), a.Interface)
@@ -122,6 +146,9 @@ func runReceive(ctx context.Context, args []string) {
 	fs := flag.NewFlagSet("receive", flag.ExitOnError)
 	port := fs.Int("port", 0, "TCP 监听端口（0=自动选取 49152-65535）")
 	discoverable := fs.Bool("discoverable", false, "是否开启局域网可被发现广播（默认关闭）")
+	remote := fs.Bool("remote", false, "异地接收模式：生成连接码并强制每次人工 12 位验证")
+	bypassSTUN := fs.Bool("bypass-stun", false, "完全禁用 STUN（零 STUN 报文）")
+	stun := fs.String("stun", "", "指定 STUN 服务器 host:port（逗号分隔多个）")
 	concurrency := fs.Int("concurrency", 0, "并发连接数（2-8，0=使用配置默认值4）")
 	limitMB := fs.Float64("limit-mb", 0, "限速 MB/s（0=不限速）")
 	saveDir := fs.String("save-dir", "", "保存目录")
@@ -141,17 +168,23 @@ func runReceive(ctx context.Context, args []string) {
 	go renderEvents(evCh)
 
 	_, err = app.ListenAndReceive(ctx, service.ReceiveConfig{
-		ListenPort:       *port,
-		Discoverable:     *discoverable,
-		SaveDir:          *saveDir,
-		Concurrency:      *concurrency,
-		RateLimitBPS:     int64(*limitMB * 1024 * 1024),
-		StopAfterOneFile: *once,
+		ListenPort:        *port,
+		Discoverable:      *discoverable,
+		SaveDir:           *saveDir,
+		Concurrency:       *concurrency,
+		RateLimitBPS:      int64(*limitMB * 1024 * 1024),
+		StopAfterOneFile:  *once,
+		ForceRemoteVerify: *remote,
 		OnListening: func(_ string, tcpPort int) {
 			fmt.Printf("\n[接收就绪] 本机: %s (指纹 %s)\n", app.Config.DeviceName, app.Identity.Fingerprint())
-			fmt.Printf("监听 TCP 端口: %d | 局域网广播: %v\n", tcpPort, *discoverable)
-			if addrs, err := platform.EnumerateLocalAddresses(); err == nil {
+			fmt.Printf("监听 TCP 端口: %d | 局域网广播: %v | 异地模式: %v\n", tcpPort, *discoverable, *remote)
+			if *remote {
+				printConnectCode(app, tcpPort, *stun, *bypassSTUN)
+			} else if addrs, err := platform.EnumerateLocalAddresses(); err == nil {
 				for _, a := range addrs {
+					if a.IsVirtual {
+						continue // Hide virtual TUN/reserved NICs from direct-LAN candidates.
+					}
 					if !a.IsIPv6 {
 						fmt.Printf("局域网直连地址: %s:%d\n", a.IP.String(), tcpPort)
 					}
@@ -216,6 +249,9 @@ func runSend(ctx context.Context, args []string) {
 
 	fs := flag.NewFlagSet("send", flag.ExitOnError)
 	target := fs.String("to", "", "目标接收端地址，例如 192.168.1.20:49152")
+	codeText := fs.String("code", "", "异地连接码（Base32），IPv6 优先阶梯 + 降级兜底")
+	manualAddr := fs.String("manual", "", "手动地址 IP:端口（第 4 级兜底，配合 --code）")
+	bypassSTUN := fs.Bool("bypass-stun", false, "完全禁用 STUN（零 STUN 报文）")
 	scanFirst := fs.Bool("scan", false, "扫描局域网设备并交互选择")
 	concurrency := fs.Int("concurrency", 0, "并发连接数（2-8，0=使用配置默认值4）")
 	limitMB := fs.Float64("limit-mb", 0, "限速 MB/s（0=不限速）")
@@ -229,6 +265,30 @@ func runSend(ctx context.Context, args []string) {
 	defer app.Close()
 
 	stdin := bufio.NewReader(os.Stdin)
+	evCh, unsub := app.Subscribe()
+	defer unsub()
+	go renderEvents(evCh)
+
+	verifyFn := func(_ context.Context, req handshake.VerifyRequest) (bool, error) {
+		return promptVerify(stdin, req)
+	}
+
+	// Connect Code path: strict IPv6 -> LAN -> STUN -> Manual ladder + fallback.
+	if c := strings.TrimSpace(*codeText); c != "" {
+		m, report, err := app.SendWithConnectCode(ctx, c, paths, service.RemoteSendConfig{
+			Concurrency:  *concurrency,
+			RateLimitBPS: int64(*limitMB * 1024 * 1024),
+			ManualAddr:   strings.TrimSpace(*manualAddr),
+			BypassSTUN:   *bypassSTUN,
+		}, verifyFn)
+		if err != nil {
+			fatal(err)
+		}
+		printDialReport(report)
+		fmt.Printf("\n[发送成功] 共 %d 个文件（总大小 %s）\n", len(m.Files), formatBytes(m.TotalSize()))
+		return
+	}
+
 	targetAddr := strings.TrimSpace(*target)
 
 	if targetAddr == "" && *scanFirst {
@@ -238,7 +298,7 @@ func runSend(ctx context.Context, args []string) {
 			fatal(err)
 		}
 		if len(peers) == 0 {
-			fatal(fmt.Errorf("未发现局域网设备，请改用 --to <IP:端口>"))
+			fatal(fmt.Errorf("未发现局域网设备，请改用 --to <IP:端口> 或 --code <连接码>"))
 		}
 		for i, p := range peers {
 			fmt.Printf("  [%d] %s (指纹 %s)  %s\n", i+1, p.DeviceName, p.PubKeyFP, p.Addr())
@@ -253,23 +313,126 @@ func runSend(ctx context.Context, args []string) {
 	}
 
 	if targetAddr == "" {
-		fatal(fmt.Errorf("请指定目标地址：--to <IP:端口> 或使用 --scan"))
+		targetAddr = strings.TrimSpace(*manualAddr)
 	}
-
-	evCh, unsub := app.Subscribe()
-	defer unsub()
-	go renderEvents(evCh)
+	if targetAddr == "" {
+		fatal(fmt.Errorf("请指定目标：--code <连接码>、--to <IP:端口> 或 --scan"))
+	}
 
 	m, err := app.SendPaths(ctx, targetAddr, paths, service.SendConfig{
 		Concurrency:  *concurrency,
 		RateLimitBPS: int64(*limitMB * 1024 * 1024),
-	}, func(_ context.Context, req handshake.VerifyRequest) (bool, error) {
-		return promptVerify(stdin, req)
-	})
+	}, verifyFn)
 	if err != nil {
 		fatal(err)
 	}
 	fmt.Printf("\n[发送成功] 共 %d 个文件（总大小 %s）\n", len(m.Files), formatBytes(m.TotalSize()))
+}
+
+func runStunCheck(ctx context.Context, args []string) {
+	fs := flag.NewFlagSet("stun-check", flag.ExitOnError)
+	stun := fs.String("stun", "", "指定 STUN 服务器 host:port（逗号分隔多个）")
+	dataDir := fs.String("data-dir", "", "自定义数据目录")
+	_ = fs.Parse(args)
+
+	app, err := service.NewApp(*dataDir)
+	if err != nil {
+		fatal(err)
+	}
+	defer app.Close()
+
+	var servers []string
+	if *stun != "" {
+		for _, s := range strings.Split(*stun, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				servers = append(servers, t)
+			}
+		}
+	}
+	if len(servers) == 0 {
+		if len(app.Config.STUNServers) > 0 {
+			servers = app.Config.STUNServers
+		} else {
+			servers = netconnect.DefaultSTUNServers
+		}
+	}
+
+	fmt.Printf("正在探测 NAT 类型与公网出口（STUN 服务器: %s）...\n", strings.Join(servers, ", "))
+	res, err := app.STUNCheck(ctx, servers)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Printf("NAT 分类: %s\n", res.Classification)
+	if res.PublicAddr != "" {
+		fmt.Printf("公网地址: %s\n", res.PublicAddr)
+	}
+	fmt.Printf("说明: %s\n", res.Explanation)
+	if len(res.ProbedServers) > 0 {
+		fmt.Printf("可用服务器: %s\n", strings.Join(res.ProbedServers, ", "))
+	}
+}
+
+// printConnectCode generates and prints the signed Connect Code (Base32 text,
+// 12-digit short code, expiry) plus IPv6/NAT readiness tips for `receive --remote`.
+func printConnectCode(app *service.App, tcpPort int, stunFlag string, bypassSTUN bool) {
+	var stunServers []string
+	if stunFlag != "" {
+		for _, s := range strings.Split(stunFlag, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				stunServers = append(stunServers, t)
+			}
+		}
+	}
+	enableSTUN := !bypassSTUN
+	code, cands, nat, err := app.GenerateConnectCode(tcpPort, service.RemoteCodeOptions{
+		EnableSTUN: enableSTUN,
+		BypassSTUN: bypassSTUN,
+		STUNServers: stunServers,
+	})
+	if err != nil {
+		fmt.Printf("[警告] 生成连接码失败: %v\n", err)
+		return
+	}
+	b32, _ := code.EncodeBase32()
+
+	fmt.Println("\n========== 异地连接码（5 分钟有效）==========")
+	fmt.Println(b32)
+	fmt.Println("---------------------------------------------")
+	fmt.Printf("12 位短码: %s\n", code.ShortCode12())
+	fmt.Printf("过期时间: %s\n", code.ExpiresAt.Local().Format("15:04:05"))
+	fmt.Println("候选地址阶梯:")
+	for _, c := range cands {
+		fmt.Printf("  - [%s] %s\n", c.Tier, c.Addr)
+	}
+	switch {
+	case nat != nil:
+		fmt.Printf("STUN/NAT: %s — %s\n", nat.Classification, nat.Explanation)
+	case enableSTUN:
+		fmt.Println("STUN/NAT: 未探测")
+	default:
+		fmt.Println("STUN/NAT: 已绕过（--bypass-stun）")
+	}
+	if st := platform.InspectIPv6Status(); st.Summary != "" {
+		fmt.Printf("IPv6 就绪: %s\n", st.Summary)
+	}
+	fmt.Println("提示: 请把上方 Base32 连接码（或 12 位短码）发给发送方；异地连接每次都必须双方人工核对 12 位验证码。")
+	fmt.Println("=============================================")
+}
+
+func printDialReport(report *netconnect.DialReport) {
+	if report == nil {
+		return
+	}
+	if report.PublicAddr != "" {
+		fmt.Printf("[连接报告] 公网地址: %s | NAT: %s (%s)\n", report.PublicAddr, report.NAT, report.NATExplain)
+	}
+	for _, a := range report.Attempts {
+		status := "失败"
+		if a.Err == nil {
+			status = "成功"
+		}
+		fmt.Printf("[连接报告] [%s] %s %s (%s)\n", a.Tier, a.Addr, status, a.Duration.Round(time.Millisecond))
+	}
 }
 
 func runTrust(args []string) {

@@ -227,6 +227,10 @@ type ReceiveConfig struct {
 	AcceptManifest   func(ctx context.Context, peerName string, m manifest.Manifest) (bool, error)
 	OnListening      func(addr string, tcpPort int)
 	StopAfterOneFile bool
+	// ForceRemoteVerify forces IsLAN=false for every incoming connection, so
+	// manual 12-digit verification is ALWAYS required even on loopback/LAN and
+	// even for peers already in the TrustStore (Section 6: "异地每次都必须认证").
+	ForceRemoteVerify bool
 }
 
 // ListenAndReceive starts a TCP listener (and optional LAN UDP broadcaster when Discoverable=true),
@@ -385,7 +389,7 @@ func (a *App) dispatchIncomingConn(
 	defer ch.Close()
 
 	remoteIP := extractIP(ch.RemoteAddr())
-	isLAN := platform.IsLANIP(remoteIP)
+	isLAN := platform.IsLANIP(remoteIP) && !rcfg.ForceRemoteVerify
 
 	a.setState(StateConnected, fmt.Sprintf("收到来自 %s 的连接", ch.RemoteAddr()))
 	a.setState(StateHandshaking, "正在进行 TLS 1.3 与身份握手")

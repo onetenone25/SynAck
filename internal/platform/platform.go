@@ -1,10 +1,13 @@
 package platform
 
 import (
+	"bytes"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 )
 
 // KeyStore abstracts secure storage of the device's long-term Ed25519 private key.
@@ -109,6 +112,10 @@ type LocalAddress struct {
 	IP        net.IP
 	IsIPv6    bool
 	IsGlobal  bool
+	// IsVirtual marks non-routable special-use IPv4 addresses (RFC 2544
+	// benchmarking/TUN 198.18.0.0/15, CGNAT 100.64.0.0/10, 0.0.0.0/8 and
+	// 240.0.0.0/4). These are never reported as public (IsGlobal is false).
+	IsVirtual bool
 }
 
 // EnumerateLocalAddresses inspects local network interfaces without generating any network traffic.
@@ -134,15 +141,21 @@ func EnumerateLocalAddresses() ([]LocalAddress, error) {
 			case *net.IPAddr:
 				ip = v.IP
 			}
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || isUnspecifiedIP(ip) {
 				continue
 			}
 			isV6 := ip.To4() == nil
+			isVirtual := !isV6 && IsVirtualIPv4(ip)
+			isGlobal := IsGlobalIPv6(ip)
+			if !isV6 {
+				isGlobal = IsPublicIPv4(ip)
+			}
 			out = append(out, LocalAddress{
 				Interface: iface.Name,
 				IP:        ip,
 				IsIPv6:    isV6,
-				IsGlobal:  ip.IsGlobalUnicast() && !ip.IsPrivate(),
+				IsGlobal:  isGlobal,
+				IsVirtual: isVirtual,
 			})
 		}
 	}
@@ -155,6 +168,277 @@ func IsLANIP(ip net.IP) bool {
 		return false
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// Candidate priority tiers. Lower values are preferred. PriorityNone means the
+// address is not eligible as a direct-connection candidate.
+const (
+	PriorityNone       = 0
+	PriorityGlobalIPv6 = 1
+	PriorityLAN        = 2
+	PriorityPublicIPv4 = 3
+)
+
+var (
+	netsRFC1918   = []*net.IPNet{mustCIDR("10.0.0.0/8"), mustCIDR("172.16.0.0/12"), mustCIDR("192.168.0.0/16")}
+	netCGNAT      = mustCIDR("100.64.0.0/10")
+	netRFC2544    = mustCIDR("198.18.0.0/15")
+	netV4Unspec   = mustCIDR("0.0.0.0/8")
+	netV4Reserved = mustCIDR("240.0.0.0/4")
+	netIPv6ULA    = mustCIDR("fc00::/7")
+)
+
+func mustCIDR(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		panic("platform: invalid CIDR " + s)
+	}
+	return n
+}
+
+func ipInAny(ip net.IP, nets ...*net.IPNet) bool {
+	for _, n := range nets {
+		if n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRFC1918 reports whether ip is an IPv4 private-use (RFC 1918) address.
+func IsRFC1918(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && ipInAny(v4, netsRFC1918...)
+}
+
+// IsCGNAT reports whether ip is in the IPv4 carrier-grade NAT range 100.64.0.0/10.
+func IsCGNAT(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && netCGNAT.Contains(v4)
+}
+
+// IsRFC2544 reports whether ip is in the RFC 2544 benchmarking/TUN range 198.18.0.0/15.
+func IsRFC2544(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && netRFC2544.Contains(v4)
+}
+
+// IsIPv6ULA reports whether ip is an IPv6 unique local address (fc00::/7).
+func IsIPv6ULA(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	v6 := ip.To16()
+	return v6 != nil && netIPv6ULA.Contains(v6)
+}
+
+// IsVirtualIPv4 reports whether ip is a special-use, non-routable IPv4 address
+// that must never be advertised as public: RFC 2544 benchmarking/TUN
+// (198.18.0.0/15), CGNAT (100.64.0.0/10), 0.0.0.0/8 and 240.0.0.0/4.
+func IsVirtualIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return ipInAny(v4, netRFC2544, netCGNAT, netV4Unspec, netV4Reserved)
+}
+
+// IsPublicIPv4 reports whether ip is a directly assigned, globally routable
+// IPv4 unicast address. Private, loopback, link-local, unspecified, multicast,
+// broadcast, reserved, CGNAT and RFC 2544 addresses all return false.
+func IsPublicIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4.IsLoopback() || v4.IsUnspecified() || v4.IsMulticast() || v4.IsLinkLocalUnicast() {
+		return false
+	}
+	if IsRFC1918(v4) || IsVirtualIPv4(v4) {
+		return false
+	}
+	return true
+}
+
+// IsGlobalIPv6 reports whether ip is a globally routable IPv6 unicast address.
+// ULA (fc00::/7), link-local (fe80::/10), loopback, unspecified and multicast
+// addresses all return false.
+func IsGlobalIPv6(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return false
+	}
+	if !v6.IsGlobalUnicast() || v6.IsPrivate() || v6.IsLinkLocalUnicast() ||
+		v6.IsLoopback() || v6.IsUnspecified() || v6.IsMulticast() || IsIPv6ULA(v6) {
+		return false
+	}
+	return true
+}
+
+func isUnspecifiedIP(ip net.IP) bool {
+	if ip.IsUnspecified() {
+		return true
+	}
+	v4 := ip.To4()
+	return v4 != nil && netV4Unspec.Contains(v4)
+}
+
+// IPClass describes how an IP address maps onto candidate priority tiers.
+type IPClass struct {
+	Priority int
+	IsIPv6   bool
+	IsGlobal bool
+	IsLAN    bool
+}
+
+// ClassifyIP classifies ip into a candidate priority tier:
+//   - PriorityGlobalIPv6 (1): global unicast IPv6
+//   - PriorityLAN (2): RFC 1918 IPv4 or IPv6 ULA (fc00::/7)
+//   - PriorityPublicIPv4 (3): directly assigned public IPv4
+//
+// Everything else returns PriorityNone (0).
+func ClassifyIP(ip net.IP) IPClass {
+	if ip == nil {
+		return IPClass{}
+	}
+	if v4 := ip.To4(); v4 != nil {
+		switch {
+		case IsRFC1918(v4):
+			return IPClass{Priority: PriorityLAN, IsLAN: true}
+		case IsPublicIPv4(v4):
+			return IPClass{Priority: PriorityPublicIPv4, IsGlobal: true}
+		default:
+			return IPClass{}
+		}
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return IPClass{}
+	}
+	switch {
+	case IsGlobalIPv6(v6):
+		return IPClass{Priority: PriorityGlobalIPv6, IsIPv6: true, IsGlobal: true}
+	case IsIPv6ULA(v6):
+		return IPClass{Priority: PriorityLAN, IsIPv6: true, IsLAN: true}
+	default:
+		// Keep the address family visible even when ineligible.
+		return IPClass{IsIPv6: true}
+	}
+}
+
+// CandidateAddr is a local address usable for direct connections, tagged with
+// a strict priority tier (1 = global IPv6, 2 = LAN, 3 = public IPv4).
+type CandidateAddr struct {
+	IP        net.IP
+	Port      int
+	IsIPv6    bool
+	IsGlobal  bool
+	IsLAN     bool
+	Interface string
+	Priority  int
+}
+
+// SortCandidates orders candidates strictly by ascending priority, with
+// deterministic tie-breaking on IP bytes and interface name.
+func SortCandidates(cands []CandidateAddr) {
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].Priority != cands[j].Priority {
+			return cands[i].Priority < cands[j].Priority
+		}
+		if c := bytes.Compare(cands[i].IP.To16(), cands[j].IP.To16()); c != 0 {
+			return c < 0
+		}
+		return cands[i].Interface < cands[j].Interface
+	})
+}
+
+// BuildLocalCandidates enumerates local interface addresses (100% local, zero
+// network traffic) and returns direct-connection candidates sorted strictly by
+// priority. Virtual, loopback, link-local, unspecified, multicast and reserved
+// addresses are excluded.
+func BuildLocalCandidates(tcpPort int) ([]CandidateAddr, error) {
+	addrs, err := EnumerateLocalAddresses()
+	if err != nil {
+		return nil, err
+	}
+	return candidatesFromLocal(addrs, tcpPort), nil
+}
+
+// candidatesFromLocal converts already-enumerated local addresses into sorted
+// candidates. Kept separate so classification/sorting can be unit tested with
+// synthetic addresses without relying on host NICs.
+func candidatesFromLocal(addrs []LocalAddress, tcpPort int) []CandidateAddr {
+	out := make([]CandidateAddr, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP == nil || a.IsVirtual {
+			continue
+		}
+		c := ClassifyIP(a.IP)
+		if c.Priority == PriorityNone {
+			continue
+		}
+		out = append(out, CandidateAddr{
+			IP:        append(net.IP(nil), a.IP...),
+			Port:      tcpPort,
+			IsIPv6:    c.IsIPv6,
+			IsGlobal:  c.IsGlobal,
+			IsLAN:     c.IsLAN,
+			Interface: a.Interface,
+			Priority:  c.Priority,
+		})
+	}
+	SortCandidates(out)
+	return out
+}
+
+// IPv6Status summarizes local IPv6/IPv4 readiness. It is computed purely from
+// local interface enumeration (zero network packets).
+type IPv6Status struct {
+	HasGlobalIPv6   bool
+	GlobalIPv6Addrs []string
+	HasLANIPv4      bool
+	LANIPv4Addrs    []string
+	Summary         string
+}
+
+// InspectIPv6Status reports whether this host has global IPv6 and/or LAN IPv4
+// addresses by inspecting local interfaces only. No network traffic is sent.
+func InspectIPv6Status() IPv6Status {
+	var st IPv6Status
+	addrs, err := EnumerateLocalAddresses()
+	if err != nil {
+		st.Summary = "本地网络接口枚举失败: " + err.Error()
+		return st
+	}
+	for _, a := range addrs {
+		if a.IsIPv6 {
+			if IsGlobalIPv6(a.IP) {
+				st.GlobalIPv6Addrs = append(st.GlobalIPv6Addrs, a.IP.String())
+			}
+			continue
+		}
+		if IsRFC1918(a.IP) {
+			st.LANIPv4Addrs = append(st.LANIPv4Addrs, a.IP.String())
+		}
+	}
+	sort.Strings(st.GlobalIPv6Addrs)
+	sort.Strings(st.LANIPv4Addrs)
+	st.HasGlobalIPv6 = len(st.GlobalIPv6Addrs) > 0
+	st.HasLANIPv4 = len(st.LANIPv4Addrs) > 0
+	switch {
+	case st.HasGlobalIPv6 && st.HasLANIPv4:
+		st.Summary = fmt.Sprintf("可用: 公网 IPv6 %d 个, 局域网 IPv4 %d 个 (仅本地枚举)", len(st.GlobalIPv6Addrs), len(st.LANIPv4Addrs))
+	case st.HasGlobalIPv6:
+		st.Summary = fmt.Sprintf("可用: 公网 IPv6 %d 个, 无局域网 IPv4 (仅本地枚举)", len(st.GlobalIPv6Addrs))
+	case st.HasLANIPv4:
+		st.Summary = fmt.Sprintf("可用: 仅局域网 IPv4 %d 个, 无公网 IPv6 (仅本地枚举)", len(st.LANIPv4Addrs))
+	default:
+		st.Summary = "未检测到公网 IPv6 或局域网 IPv4 地址 (仅本地枚举)"
+	}
+	return st
 }
 
 func statExists(p string) bool {
