@@ -615,6 +615,7 @@ func (a *App) SendSourceWithConfig(ctx context.Context, targetAddr string, src t
 		conc = a.Config.Concurrency
 	}
 
+	start := time.Now()
 	a.setState(StateTransferring, fmt.Sprintf("开始向 %s 发送 %s", hs.PeerName, src.Name()))
 	m, err := transfer.Send(ctx, hs.Channel, src, transfer.SendOptions{
 		Concurrency:   conc,
@@ -627,6 +628,7 @@ func (a *App) SendSourceWithConfig(ctx context.Context, targetAddr string, src t
 			a.emit(Event{Time: time.Now(), Kind: EventProgress, State: StateTransferring, Progress: &cp})
 		},
 	})
+	a.recordSendHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, m, src.Name(), time.Since(start), err)
 	if err != nil {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
