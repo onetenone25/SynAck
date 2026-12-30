@@ -1,0 +1,22 @@
+# Build outputs
+/synack
+/synack.exe
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.apk
+
+# Local runtime data & test artifacts
+/data/
+*.part
+*.part.state
+*.log
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
