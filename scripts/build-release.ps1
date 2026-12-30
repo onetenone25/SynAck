@@ -60,15 +60,19 @@ if ($WithGUI -and (Test-Path (Join-Path $RepoRoot "cmd\synack-gui"))) {
     Write-Host "Portable package created: $ZipOut"
 
     # Build Windows installer if Inno Setup (ISCC.exe) is installed
-    $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-    if (-not $iscc) {
-        $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-        if (Test-Path $defaultIscc) { $iscc = Get-Item $defaultIscc }
+    $isccExe = $null
+    $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($isccCmd) {
+        $isccExe = $isccCmd.Source
+    } else {
+        foreach ($cand in @("D:\GeminiWork\tools\inno\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+            if (Test-Path $cand) { $isccExe = $cand; break }
+        }
     }
-    if ($iscc) {
+    if ($isccExe) {
         Write-Host "=== Building Windows amd64 Installer (Inno Setup) ==="
         $issPath = Join-Path $PSScriptRoot "synack-installer.iss"
-        & $iscc.FullName "/DAppVersion=$Version" "/DArch=amd64" "/DBinaryPath=$(Join-Path $Dist "synack-$Version-windows-amd64.exe")" $issPath
+        & $isccExe "/DAppVersion=$Version" "/DArch=amd64" "/DBinaryPath=$(Join-Path $Dist "synack-$Version-windows-amd64.exe")" $issPath
     } else {
         Write-Host "[Info] Inno Setup (ISCC.exe) not found locally; skipping Windows setup .exe (built automatically in GitHub Actions)."
     }

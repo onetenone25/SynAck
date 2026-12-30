@@ -134,9 +134,18 @@ jobs:
             -name SynAck \
             -app-version "${{ steps.ver.outputs.version }}" \
             -tags no_emoji \
-            -icon assets/icon.png \
+            -release \
+            -icon "$(pwd)/assets/icon.png" \
             -src ./cmd/synack-gui
-          mv SynAck.apk "dist/synack-${{ steps.ver.outputs.version }}-android-universal.apk"
+          keytool -genkeypair -keystore /tmp/synack.jks -storepass synack010 -keypass synack010 \
+            -alias synack -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=SynAck, OU=OpenSource, O=SynAck, L=Local, ST=Local, C=CN"
+          BT_DIR="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -n 1)"
+          "$BT_DIR/zipalign" -f -p 4 cmd/synack-gui/SynAck.apk /tmp/synack-aligned.apk
+          "$BT_DIR/apksigner" sign --ks /tmp/synack.jks --ks-key-alias synack \
+            --ks-pass pass:synack010 --key-pass pass:synack010 \
+            --out "dist/synack-${{ steps.ver.outputs.version }}-android-universal.apk" \
+            /tmp/synack-aligned.apk
 
       - uses: actions/upload-artifact@v4
         with:
