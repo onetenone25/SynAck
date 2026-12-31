@@ -510,8 +510,9 @@ func (b *Bridge) cmdStartReceive(raw json.RawMessage) string {
 						"remote":       args.Remote,
 					}
 					code, cands, nat, cerr := b.App.GenerateConnectCode(tcpPort, service.RemoteCodeOptions{
-						EnableSTUN: args.Remote,
-						BypassSTUN: !args.Remote,
+						EnableSTUN:       args.Remote,
+						BypassSTUN:       !args.Remote,
+						EnableRendezvous: args.Remote && b.App.Config.EnableRendezvous,
 					})
 					if ctx.Err() != nil {
 						return
@@ -531,6 +532,7 @@ func (b *Bridge) cmdStartReceive(raw json.RawMessage) string {
 						payload["expires_at"] = code.ExpiresAt.UTC().Format(time.RFC3339)
 						payload["candidate_count"] = len(cands)
 						payload["ipv6_count"] = v6Count
+						payload["rendezvous_enabled"] = args.Remote && b.App.Config.EnableRendezvous
 						if nat != nil {
 							payload["nat"] = string(nat.Classification)
 						}

@@ -10,7 +10,7 @@ const (
 	// AppName is the application name.
 	AppName = "SynAck"
 	// AppVersion is the current application release version.
-	AppVersion = "0.3.0"
+	AppVersion = "0.3.5"
 	// ProtocolVersion follows Major.Minor.Patch per Section 13 of 企划.md.
 	// Major mismatch => incompatible; Minor/Patch mismatch => interoperable.
 	ProtocolVersion = "1.0.0"

@@ -16,6 +16,7 @@ import (
 	"synack/internal/connectcode"
 	"synack/internal/crypto"
 	"synack/internal/handshake"
+	"synack/internal/holepunch"
 	"synack/internal/logx"
 	"synack/internal/manifest"
 	"synack/internal/netconnect"
@@ -46,14 +47,17 @@ type PairedSessionInfo struct {
 
 // SessionConnectConfig configures establishing a persistent bidirectional session.
 type SessionConnectConfig struct {
-	ManualAddr     string
-	BypassSTUN     bool
-	STUNServers    []string
-	SaveDir        string
-	Concurrency    int
-	RateLimitBPS   int64
-	NewController  func() *transfer.Controller
-	AcceptManifest func(ctx context.Context, peerName string, m manifest.Manifest) (bool, error)
+	ManualAddr         string
+	BypassSTUN         bool
+	STUNServers        []string
+	BypassRendezvous   bool
+	RendezvousServers  []string
+	AllowLoopbackPunch bool // Only for automated tests
+	SaveDir            string
+	Concurrency        int
+	RateLimitBPS       int64
+	NewController      func() *transfer.Controller
+	AcceptManifest     func(ctx context.Context, peerName string, m manifest.Manifest) (bool, error)
 }
 
 // PairedSession represents an active, TLS 1.3 + Ed25519 verified persistent
@@ -67,6 +71,8 @@ type PairedSession struct {
 	ch            *crypto.Channel
 	sessionSecret []byte
 	dialTarget    string // Used by Connector to dial MsgAttachData sub-connections
+	tunnel        *holepunch.Tunnel
+	dialExtraFn   transfer.DialExtraConnFunc
 	saveDir       string
 	concurrency   int
 	rateLimitBPS  int64
@@ -180,30 +186,73 @@ func (a *App) ConnectPersistentWithCode(ctx context.Context, codeText string, sc
 		"bypass_stun":     scfg.BypassSTUN,
 	})
 
-	dialRes, err := netconnect.DialWithLadder(ctx, netconnect.DialRequest{
-		Candidates:    candidates,
-		STUNServers:   selectSTUNServers(scfg.STUNServers, a.Config.STUNServers),
-		STUNLocalPort: 0,
-		BypassSTUN:    scfg.BypassSTUN,
-		Timeout:       handshake.DefaultConnectTimeout,
+	canPunch := a.Config.EnableRendezvous && !scfg.BypassRendezvous
+	dialReq := netconnect.DialRequest{
+		Candidates:          candidates,
+		STUNServers:         selectSTUNServers(scfg.STUNServers, a.Config.STUNServers),
+		STUNLocalPort:       0,
+		BypassSTUN:          scfg.BypassSTUN,
+		Timeout:             handshake.DefaultConnectTimeout,
+		OffSubnetLANTimeout: 1200 * time.Millisecond,
 		OnTierAttempt: func(tier netconnect.Tier, count int) {
 			a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
 		},
 		Logger: a.Logger,
-	})
-	if err != nil {
+	}
+	if canPunch {
+		dialReq.TierTimeouts = map[netconnect.Tier]time.Duration{
+			netconnect.TierIPv6Direct: 5 * time.Second,
+			netconnect.TierSTUN:       2500 * time.Millisecond,
+		}
+	}
+
+	dialRes, err := netconnect.DialWithLadder(ctx, dialReq)
+	var (
+		rawConn      net.Conn
+		dialAddr     string
+		dialDuration time.Duration
+		tierLabel    string
+		punchTunnel  *holepunch.Tunnel
+	)
+	if err == nil {
+		rawConn = dialRes.Conn
+		dialAddr = dialRes.Addr
+		dialDuration = dialRes.DialDuration
+		tierLabel = dialRes.Tier.String()
+	} else if ctx.Err() == nil && canPunch {
+		a.Logger.Info("service", "direct persistent dial failed; attempting E2EE UDP/QUIC hole punch", map[string]any{
+			"direct_error": err.Error(),
+		})
+		tun, st, label, perr := a.dialViaHolePunch(ctx, code, scfg.BypassSTUN, scfg.STUNServers, scfg.RendezvousServers, scfg.AllowLoopbackPunch)
+		if perr != nil {
+			a.setState(StateFailed, perr.Error())
+			a.setState(StateIdle, "返回空闲")
+			return nil, perr
+		}
+		punchTunnel = tun
+		rawConn = st
+		dialAddr = formatTunnelRemoteAddr(tun)
+		dialDuration = 50 * time.Millisecond
+		tierLabel = label
+	} else {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
 		return nil, err
 	}
 
-	hs, err := a.handshakeConnectorWithCaps(ctx, dialRes.Conn, dialRes.Addr, dialRes.DialDuration, false, sessionCapabilities, verifyFn)
+	hs, err := a.handshakeConnectorWithCaps(ctx, rawConn, dialAddr, dialDuration, false, sessionCapabilities, verifyFn)
 	if err != nil {
+		if punchTunnel != nil {
+			_ = punchTunnel.Close()
+		}
 		return nil, err
 	}
 
 	if !bytes.Equal(hs.PeerPublicKey, code.PublicKey) {
 		_ = hs.Channel.Close()
+		if punchTunnel != nil {
+			_ = punchTunnel.Close()
+		}
 		pinErr := logx.NewError(
 			logx.ErrSignatureInvalid,
 			"连接码设备公钥与握手对方公钥不一致",
@@ -219,7 +268,7 @@ func (a *App) ConnectPersistentWithCode(ctx context.Context, codeText string, sc
 		return nil, pinErr
 	}
 
-	return a.startConnectorSession(hs, dialRes.Addr, false, dialRes.Tier.String(), scfg)
+	return a.startConnectorSessionWithTunnel(hs, dialAddr, false, tierLabel, scfg, punchTunnel)
 }
 
 func (a *App) handshakeConnectorWithCaps(
@@ -264,8 +313,15 @@ func (a *App) handshakeConnectorWithCaps(
 }
 
 func (a *App) startConnectorSession(hs *handshake.Result, targetAddr string, isLAN bool, tierLabel string, scfg SessionConnectConfig) (*PairedSessionInfo, error) {
+	return a.startConnectorSessionWithTunnel(hs, targetAddr, isLAN, tierLabel, scfg, nil)
+}
+
+func (a *App) startConnectorSessionWithTunnel(hs *handshake.Result, targetAddr string, isLAN bool, tierLabel string, scfg SessionConnectConfig, tun *holepunch.Tunnel) (*PairedSessionInfo, error) {
 	if hs.PeerCapabilities&protocol.CapBidirectionalSession == 0 {
 		_ = hs.Channel.Close()
+		if tun != nil {
+			_ = tun.Close()
+		}
 		err := logx.NewError(
 			logx.ErrProtocolIncompatible,
 			"对方版本暂不支持持久双向连接模式",
@@ -287,6 +343,10 @@ func (a *App) startConnectorSession(hs *handshake.Result, targetAddr string, isL
 	}
 
 	sess := a.installPairedSession(hs, handshake.RoleConnector, targetAddr, isLAN, tierLabel, saveDir, conc, scfg.RateLimitBPS, scfg.NewController, scfg.AcceptManifest)
+	if tun != nil {
+		sess.tunnel = tun
+		sess.dialExtraFn = a.makeDialExtraConnOverTunnel(tun, hs.SessionSecret)
+	}
 	go sess.run()
 
 	cp := sess.Info
@@ -302,7 +362,13 @@ func (a *App) runListenerSession(
 	rcfg ReceiveConfig,
 ) {
 	tierLabel := "跨网直连"
-	if isLAN {
+	if _, isUDP := hs.Channel.RemoteAddr().(*net.UDPAddr); isUDP {
+		if ip := extractIP(hs.Channel.RemoteAddr()); ip != nil && platform.IsGlobalIPv6(ip) {
+			tierLabel = "IPv6打洞穿透(QUIC)"
+		} else {
+			tierLabel = "UDP打洞穿透(QUIC)"
+		}
+	} else if isLAN {
 		tierLabel = "局域网直连"
 	} else if ip := extractIP(hs.Channel.RemoteAddr()); ip != nil && platform.IsGlobalIPv6(ip) {
 		tierLabel = "IPv6直连"
@@ -407,6 +473,13 @@ func (s *PairedSession) writeJSON(msgType uint8, v any) error {
 	return err
 }
 
+func (s *PairedSession) extraConnDialer() transfer.DialExtraConnFunc {
+	if s.dialExtraFn != nil {
+		return s.dialExtraFn
+	}
+	return s.app.makeDialExtraConn(s.dialTarget, s.sessionSecret)
+}
+
 func (s *PairedSession) closeWithBye(reason string) {
 	s.closeOnce.Do(func() {
 		s.closeReason = reason
@@ -417,6 +490,9 @@ func (s *PairedSession) closeWithBye(reason string) {
 		s.writeMu.Unlock()
 		s.cancel()
 		_ = s.ch.Close()
+		if s.tunnel != nil {
+			_ = s.tunnel.Close()
+		}
 	})
 }
 
@@ -425,6 +501,9 @@ func (s *PairedSession) closeInternal(reason string) {
 		s.closeReason = reason
 		s.cancel()
 		_ = s.ch.Close()
+		if s.tunnel != nil {
+			_ = s.tunnel.Close()
+		}
 	})
 }
 
@@ -627,7 +706,7 @@ func (s *PairedSession) sendPaths(ctx context.Context, paths []string, scfg Send
 			}
 		}
 
-		dialFn := s.app.makeDialExtraConn(s.dialTarget, s.sessionSecret)
+		dialFn := s.extraConnDialer()
 		primarySub, err := dialFn(txCtx, stid, 0)
 		if err != nil {
 			return manifest.Manifest{}, logx.NewError(logx.ErrConnectFailed, "建立数据通道失败", "请检查网络连接后重试", err)
@@ -802,7 +881,7 @@ func (s *PairedSession) handleIncomingStartTransfer(req protocol.SessionStartTra
 		// Connector receiving from Listener (REVERSE DIRECTION!):
 		// Connector dials primary data channel + extra parallel channels outbound to Listener!
 		go func() {
-			dialFn := s.app.makeDialExtraConn(s.dialTarget, s.sessionSecret)
+			dialFn := s.extraConnDialer()
 			dialCtx, cancelPrimary := context.WithTimeout(s.ctx, sessionSubTimeout)
 			primarySub, err := dialFn(dialCtx, req.SessionTransferID, 0)
 			cancelPrimary()

@@ -14,6 +14,7 @@ import (
 	"synack/internal/connectcode"
 	"synack/internal/crypto"
 	"synack/internal/handshake"
+	"synack/internal/holepunch"
 	"synack/internal/logx"
 	"synack/internal/manifest"
 	"synack/internal/netconnect"
@@ -41,6 +42,13 @@ type RemoteCodeOptions struct {
 	STUNServers []string
 	// TTL is the Connect Code lifetime (<=0 => default 5 minutes).
 	TTL time.Duration
+	// EnableRendezvous subscribes to the per-code E2EE signaling channel during
+	// the code's TTL so peers behind/blocked by a home router IPv6 SPI firewall
+	// can trigger simultaneous UDP/QUIC hole punching automatically.
+	EnableRendezvous   bool
+	BypassRendezvous   bool
+	RendezvousServers  []string
+	AllowLoopbackPunch bool // Only for automated tests
 }
 
 // GenerateConnectCode enumerates local candidates, optionally probes STUN for a
@@ -99,6 +107,16 @@ func (a *App) GenerateConnectCode(tcpPort int, opts RemoteCodeOptions) (*connect
 		return nil, nil, natResult, err
 	}
 
+	if opts.EnableRendezvous && !opts.BypassRendezvous && a.Config.EnableRendezvous {
+		go func(c *connectcode.Code, ro RemoteCodeOptions) {
+			if rerr := a.StartRendezvousForCode(c, ro); rerr != nil {
+				a.Logger.Warn("service", logx.ErrConnectFailed, "rendezvous listener subscribe unavailable; direct TCP remains active", map[string]any{
+					"error": rerr.Error(),
+				})
+			}
+		}(code, opts)
+	}
+
 	return code, ladderCandidatesFromCandidateAddrs(cands), natResult, nil
 }
 
@@ -113,6 +131,10 @@ type RemoteSendConfig struct {
 	BypassSTUN bool
 	// STUNServers overrides Config.STUNServers / netconnect.DefaultSTUNServers.
 	STUNServers []string
+	// BypassRendezvous disables automatic E2EE signaling + UDP/QUIC hole-punching fallback.
+	BypassRendezvous   bool
+	RendezvousServers  []string
+	AllowLoopbackPunch bool // Only for automated tests
 }
 
 // SendWithConnectCode parses & validates a Connect Code, dials the listener
@@ -140,25 +162,62 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 		"path_count":      len(paths),
 	})
 
-	dialRes, err := netconnect.DialWithLadder(ctx, netconnect.DialRequest{
-		Candidates:    candidates,
-		STUNServers:   selectSTUNServers(scfg.STUNServers, a.Config.STUNServers),
-		STUNLocalPort: 0,
-		BypassSTUN:    scfg.BypassSTUN,
-		Timeout:       handshake.DefaultConnectTimeout,
+	canPunch := a.Config.EnableRendezvous && !scfg.BypassRendezvous
+	dialReq := netconnect.DialRequest{
+		Candidates:          candidates,
+		STUNServers:         selectSTUNServers(scfg.STUNServers, a.Config.STUNServers),
+		STUNLocalPort:       0,
+		BypassSTUN:          scfg.BypassSTUN,
+		Timeout:             handshake.DefaultConnectTimeout,
+		OffSubnetLANTimeout: 1200 * time.Millisecond,
 		OnTierAttempt: func(tier netconnect.Tier, count int) {
 			a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
 		},
 		Logger: a.Logger,
-	})
-	if err != nil {
+	}
+	if canPunch {
+		dialReq.TierTimeouts = map[netconnect.Tier]time.Duration{
+			netconnect.TierIPv6Direct: 5 * time.Second,
+			netconnect.TierSTUN:       2500 * time.Millisecond,
+		}
+	}
+
+	dialRes, err := netconnect.DialWithLadder(ctx, dialReq)
+	var (
+		rawConn      net.Conn
+		dialAddr     string
+		dialDuration time.Duration
+		punchTunnel  *holepunch.Tunnel
+	)
+	if err == nil {
+		rawConn = dialRes.Conn
+		dialAddr = dialRes.Addr
+		dialDuration = dialRes.DialDuration
+	} else if ctx.Err() == nil && canPunch {
+		a.Logger.Info("service", "direct connect code dial failed; attempting E2EE UDP/QUIC hole punch", map[string]any{
+			"direct_error": err.Error(),
+		})
+		tun, st, _, perr := a.dialViaHolePunch(ctx, code, scfg.BypassSTUN, scfg.STUNServers, scfg.RendezvousServers, scfg.AllowLoopbackPunch)
+		if perr != nil {
+			a.setState(StateFailed, perr.Error())
+			a.setState(StateIdle, "返回空闲")
+			return manifest.Manifest{}, &dialRes.Report, perr
+		}
+		punchTunnel = tun
+		rawConn = st
+		dialAddr = formatTunnelRemoteAddr(tun)
+		dialDuration = 50 * time.Millisecond
+	} else {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
 		return manifest.Manifest{}, &dialRes.Report, err
 	}
 
-	hs, err := a.handshakeRemote(ctx, dialRes.Conn, dialRes.Addr, dialRes.DialDuration, verifyFn)
+	hs, err := a.handshakeRemote(ctx, rawConn, dialAddr, dialDuration, verifyFn)
 	if err != nil {
+		if punchTunnel != nil {
+			_ = punchTunnel.Close()
+		}
 		return manifest.Manifest{}, &dialRes.Report, err
 	}
 
@@ -168,6 +227,9 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 	// tampered with or points at the wrong device — abort immediately.
 	if !bytes.Equal(hs.PeerPublicKey, code.PublicKey) {
 		_ = hs.Channel.Close()
+		if punchTunnel != nil {
+			_ = punchTunnel.Close()
+		}
 		pinErr := logx.NewError(
 			logx.ErrSignatureInvalid,
 			"连接码设备公钥与握手对方公钥不一致",
@@ -183,7 +245,14 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 		return manifest.Manifest{}, &dialRes.Report, pinErr
 	}
 
-	m, err := a.sendPathsOverHandshake(ctx, hs, dialRes.Addr, paths, scfg.Concurrency, scfg.RateLimitBPS, scfg.Controller)
+	var dialExtra transfer.DialExtraConnFunc
+	if punchTunnel != nil {
+		defer punchTunnel.Close()
+		dialExtra = a.makeDialExtraConnOverTunnel(punchTunnel, hs.SessionSecret)
+	} else {
+		dialExtra = a.makeDialExtraConn(dialAddr, hs.SessionSecret)
+	}
+	m, err := a.sendPathsOverHandshake(ctx, hs, dialExtra, paths, scfg.Concurrency, scfg.RateLimitBPS, scfg.Controller)
 	return m, &dialRes.Report, err
 }
 
@@ -273,7 +342,7 @@ func isEOFError(err error) bool {
 
 // sendPathsOverHandshake shares the established verified connection/session to
 // transfer one or more files/directories with the existing parallel engine.
-func (a *App) sendPathsOverHandshake(ctx context.Context, hs *handshake.Result, targetAddr string, paths []string, conc int, rateLimitBPS int64, controller *transfer.Controller) (manifest.Manifest, error) {
+func (a *App) sendPathsOverHandshake(ctx context.Context, hs *handshake.Result, dialExtra transfer.DialExtraConnFunc, paths []string, conc int, rateLimitBPS int64, controller *transfer.Controller) (manifest.Manifest, error) {
 	defer hs.Channel.Close()
 
 	if conc <= 0 {
@@ -286,7 +355,7 @@ func (a *App) sendPathsOverHandshake(ctx context.Context, hs *handshake.Result, 
 		Concurrency:   conc,
 		RateLimitBPS:  rateLimitBPS,
 		Controller:    controller,
-		DialExtraConn: a.makeDialExtraConn(targetAddr, hs.SessionSecret),
+		DialExtraConn: dialExtra,
 		Logger:        a.Logger,
 		OnProgress: func(p transfer.Progress) {
 			cp := p

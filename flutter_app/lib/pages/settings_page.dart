@@ -22,6 +22,8 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   late TextEditingController _nameCtrl;
   late TextEditingController _saveDirCtrl;
+  late TextEditingController _listenPortCtrl;
+  late TextEditingController _rendezvousCtrl;
   int _concurrency = 4;
   String _conflictPolicy = 'rename';
   String _language = 'zh';
@@ -29,6 +31,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _browserReceive = true;
   bool _sanitizeLogs = false;
   bool _autoUpdate = false;
+  bool _enableRendezvous = true;
   bool _exportingDiag = false;
 
   @override
@@ -52,16 +55,44 @@ class _SettingsPageState extends State<SettingsPage> {
     _browserReceive = cfg['browser_receive'] != false;
     _sanitizeLogs = cfg['sanitize_logs'] == true;
     _autoUpdate = cfg['auto_check_update'] == true;
+    _enableRendezvous = cfg['enable_rendezvous'] != false;
+    final lp = ((cfg['listen_port'] ?? 0) as num).toInt();
+    _listenPortCtrl = TextEditingController(text: lp > 0 ? '$lp' : '');
+    final rawRelays = cfg['rendezvous_servers'] is List
+        ? (cfg['rendezvous_servers'] as List).map((e) => e.toString()).where((e) => e.trim().isNotEmpty).join(', ')
+        : '';
+    _rendezvousCtrl = TextEditingController(text: rawRelays);
   }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
     _saveDirCtrl.dispose();
+    _listenPortCtrl.dispose();
+    _rendezvousCtrl.dispose();
     super.dispose();
   }
 
   void _save() {
+    final portText = _listenPortCtrl.text.trim();
+    int listenPort = 0;
+    if (portText.isNotEmpty) {
+      final parsed = int.tryParse(portText);
+      if (parsed == null || parsed < 0 || parsed > 65535) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('监听端口必须是 1–65535 之间的整数（留空或 0 表示自动分配）')),
+        );
+        return;
+      }
+      listenPort = parsed;
+    }
+
+    final customRelays = _rendezvousCtrl.text
+        .split(RegExp(r'[,;\n]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
     final updated = Map<String, dynamic>.from(widget.ctrl.config);
     if (_nameCtrl.text.trim().isNotEmpty) {
       updated['device_name'] = _nameCtrl.text.trim();
@@ -76,6 +107,9 @@ class _SettingsPageState extends State<SettingsPage> {
     updated['browser_receive'] = _browserReceive;
     updated['sanitize_logs'] = _sanitizeLogs;
     updated['auto_check_update'] = _autoUpdate;
+    updated['listen_port'] = listenPort;
+    updated['enable_rendezvous'] = _enableRendezvous;
+    updated['rendezvous_servers'] = customRelays;
 
     if (widget.ctrl.saveConfig(updated)) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -227,7 +261,41 @@ class _SettingsPageState extends State<SettingsPage> {
                         value: _autoUpdate,
                         onChanged: (v) => setState(() => _autoUpdate = v),
                       ),
+                      const Divider(height: 20),
+                      Text(s.t('settings.listen_port'), style: theme.textTheme.labelMedium),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: _listenPortCtrl,
+                        keyboardType: TextInputType.number,
+                        style: SynAckTheme.mono(context, fontSize: 13),
+                        decoration: InputDecoration(
+                          hintText: s.t('settings.listen_port_hint'),
+                        ),
+                      ),
                       const SizedBox(height: 10),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(s.t('settings.enable_rendezvous'), style: theme.textTheme.bodyMedium),
+                        subtitle: Text(
+                          s.t('settings.enable_rendezvous_desc'),
+                          style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                        ),
+                        value: _enableRendezvous,
+                        onChanged: (v) => setState(() => _enableRendezvous = v),
+                      ),
+                      if (_enableRendezvous) ...[
+                        const SizedBox(height: 8),
+                        Text(s.t('settings.rendezvous_servers'), style: theme.textTheme.labelMedium),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _rendezvousCtrl,
+                          style: SynAckTheme.mono(context, fontSize: 12.5),
+                          decoration: InputDecoration(
+                            hintText: s.t('settings.rendezvous_servers_hint'),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 14),
                       Align(
                         alignment: Alignment.centerRight,
                         child: FilledButton(

@@ -504,7 +504,7 @@ class _DevicesPageState extends State<DevicesPage> {
         ),
         const SizedBox(height: 6),
         Text(
-          '候选地址 ${rx.candidateCount} 个（公网 IPv6: ${rx.ipv6Count}）${rx.nat.isNotEmpty ? " · NAT: ${rx.nat}" : ""}',
+          '候选地址 ${rx.candidateCount} 个（公网 IPv6: ${rx.ipv6Count}）${rx.nat.isNotEmpty ? " · NAT: ${rx.nat}" : ""}${rx.rendezvousEnabled ? " · 已启用光猫穿透打洞" : ""}',
           style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
         ),
         if (rx.base32Code.isNotEmpty) ...[

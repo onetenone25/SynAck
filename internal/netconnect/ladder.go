@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"synack/internal/logx"
+	"synack/internal/platform"
 )
 
 // Tier identifies one rung of the Section 5 connection priority ladder.
@@ -97,6 +98,15 @@ type DialRequest struct {
 	// Timeout is the per-attempt dial timeout (defaults to 10s).
 	Timeout time.Duration
 
+	// TierTimeouts optionally overrides Timeout for specific tiers (e.g. shorter
+	// IPv6/STUN timeout when hole-punching fallback is ready).
+	TierTimeouts map[Tier]time.Duration
+
+	// OffSubnetLANTimeout, when > 0, bounds TierLANDirect dials whose target IP
+	// is not in any of the local device's LAN subnets (prevents 10s wasted waits
+	// when a 5G phone dials a home router's 192.168.x.x candidate).
+	OffSubnetLANTimeout time.Duration
+
 	// OnTierAttempt is optionally invoked right before each non-empty tier is attempted.
 	OnTierAttempt func(tier Tier, candidateCount int)
 
@@ -157,7 +167,14 @@ func DialWithLadder(ctx context.Context, req DialRequest) (*DialResult, error) {
 			}
 		}
 
-		winConn, winRec, attempts := dialTier(ctx, cands, req.Timeout)
+		tierTimeout := req.Timeout
+		if req.TierTimeouts != nil {
+			if override, ok := req.TierTimeouts[tier]; ok && override > 0 {
+				tierTimeout = override
+			}
+		}
+
+		winConn, winRec, attempts := dialTier(ctx, cands, tierTimeout, req.OffSubnetLANTimeout)
 		for _, rec := range attempts {
 			res.Report.Attempts = append(res.Report.Attempts, rec)
 			req.Logger.Info("netconnect", "dial attempt", map[string]any{
@@ -183,9 +200,21 @@ func DialWithLadder(ctx context.Context, req DialRequest) (*DialResult, error) {
 // Single-candidate tiers dial directly; multi-candidate tiers race in parallel
 // and cancel remaining dials immediately upon the first success (turning a
 // dead primary IPv6 + live secondary IPv6 from ~10.3s into ~0.3s).
-func dialTier(ctx context.Context, cands []Candidate, timeout time.Duration) (net.Conn, AttemptRecord, []AttemptRecord) {
+func dialTier(ctx context.Context, cands []Candidate, timeout, offSubnetLANTimeout time.Duration) (net.Conn, AttemptRecord, []AttemptRecord) {
+	effectiveTimeout := func(c Candidate) time.Duration {
+		t := timeout
+		if c.Tier == TierLANDirect && offSubnetLANTimeout > 0 && offSubnetLANTimeout < t {
+			if host, _, err := net.SplitHostPort(c.Addr); err == nil {
+				if ip := net.ParseIP(host); ip != nil && !platform.IsLocalLANReachable(ip) {
+					return offSubnetLANTimeout
+				}
+			}
+		}
+		return t
+	}
+
 	if len(cands) == 1 {
-		conn, rec := dialCandidate(ctx, cands[0], timeout)
+		conn, rec := dialCandidate(ctx, cands[0], effectiveTimeout(cands[0]))
 		if rec.Err != nil && conn != nil {
 			_ = conn.Close()
 			conn = nil
@@ -208,7 +237,7 @@ func dialTier(ctx context.Context, cands []Candidate, timeout time.Duration) (ne
 		wg.Add(1)
 		go func(idx int, c Candidate) {
 			defer wg.Done()
-			conn, rec := dialCandidate(tierCtx, c, timeout)
+			conn, rec := dialCandidate(tierCtx, c, effectiveTimeout(c))
 			attempts[idx] = rec
 			if rec.Err != nil {
 				if conn != nil {

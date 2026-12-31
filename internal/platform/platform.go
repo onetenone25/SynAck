@@ -366,6 +366,55 @@ func IsLANIP(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
+// IsLocalLANReachable reports whether a LAN/private target IP shares a subnet
+// with any non-virtual local interface on this device (loopback is always true).
+// Used by the dial ladder to avoid wasting 10 seconds dialing a home router's
+// 192.168.x.x address from a cellular 5G device on 10.x.x.x.
+func IsLocalLANReachable(targetIP net.IP) bool {
+	if targetIP == nil {
+		return false
+	}
+	if targetIP.IsLoopback() {
+		return true
+	}
+	addrs, err := EnumerateLocalAddresses()
+	if err != nil || len(addrs) == 0 {
+		return true // Conservative fallback when enumeration fails.
+	}
+	t4 := targetIP.To4()
+	for _, a := range addrs {
+		if a.IsVirtual || a.IP == nil {
+			continue
+		}
+		if t4 != nil {
+			l4 := a.IP.To4()
+			if l4 == nil {
+				continue
+			}
+			mask := a.Mask
+			if len(mask) == 16 {
+				mask = mask[12:16]
+			}
+			if len(mask) == 4 {
+				subnet := &net.IPNet{IP: l4.Mask(mask), Mask: mask}
+				if subnet.Contains(t4) {
+					return true
+				}
+			} else if l4[0] == t4[0] && l4[1] == t4[1] && l4[2] == t4[2] {
+				return true
+			}
+		} else {
+			if a.IsIPv6 && len(a.Mask) == 16 {
+				subnet := &net.IPNet{IP: a.IP.Mask(a.Mask), Mask: a.Mask}
+				if subnet.Contains(targetIP) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Candidate priority tiers. Lower values are preferred. PriorityNone means the
 // address is not eligible as a direct-connection candidate.
 const (

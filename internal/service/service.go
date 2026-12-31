@@ -100,6 +100,12 @@ type App struct {
 
 	pairedMu sync.RWMutex
 	paired   *PairedSession
+
+	rxHookMu      sync.Mutex
+	rxHookCtx     context.Context
+	rxInjectCh    chan net.Conn
+	rendezvousMu  sync.Mutex
+	rendezvousEnd func()
 }
 
 // NewApp initializes storage, structured logging, DPAPI/file identity key, config, and trust store.
@@ -275,13 +281,22 @@ func (a *App) ListenAndReceive(ctx context.Context, rcfg ReceiveConfig) (*transf
 		conc = a.Config.Concurrency
 	}
 
-	ln, tcpPort, err := listenDynamicPort(rcfg.ListenPort)
+	listenPort := rcfg.ListenPort
+	if listenPort <= 0 && a.Config.ListenPort > 0 {
+		listenPort = a.Config.ListenPort
+	}
+
+	ln, tcpPort, err := listenDynamicPort(listenPort)
 	if err != nil {
 		return nil, err
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+
+	injectedCh := make(chan net.Conn, 16)
+	a.setReceiveHook(runCtx, injectedCh)
+	defer a.clearReceiveHook()
 
 	go func() {
 		<-runCtx.Done()
@@ -341,6 +356,28 @@ func (a *App) ListenAndReceive(ctx context.Context, rcfg ReceiveConfig) (*transf
 					primaryDone <- primaryOutcome{res: res, err: err}
 				}
 			}(conn)
+		}
+	}()
+
+	// Also dispatch incoming streams from UDP/QUIC hole-punched tunnels seamlessly.
+	go func() {
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case raw := <-injectedCh:
+				if raw == nil {
+					continue
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					res, isPrimary, err := a.dispatchIncomingConn(runCtx, c, saveDir, conc, rcfg)
+					if isPrimary {
+						primaryDone <- primaryOutcome{res: res, err: err}
+					}
+				}(raw)
+			}
 		}
 	}()
 
@@ -769,38 +806,42 @@ func (a *App) makeDialExtraConn(targetAddr string, sessionSecret []byte) transfe
 		if err != nil {
 			return nil, err
 		}
-		subCh, err := crypto.WrapTLSClient(raw, handshake.DefaultHandshakeTimeout)
-		if err != nil {
-			_ = raw.Close()
-			return nil, err
-		}
-		subEKM, err := subCh.ExportBindingMaterial()
-		if err != nil {
-			_ = subCh.Close()
-			return nil, err
-		}
-		mac := protocol.ComputeAttachMAC(sessionSecret, transferID, connIndex, subEKM)
-		_ = subCh.SetDeadline(time.Now().Add(10 * time.Second))
-		if err := protocol.WriteJSON(subCh, protocol.MsgAttachData, protocol.AttachDataPayload{
-			TransferID: transferID,
-			ConnIndex:  connIndex,
-			AuthMACHex: mac,
-		}); err != nil {
-			_ = subCh.Close()
-			return nil, err
-		}
-		var ack protocol.AttachAckPayload
-		if err := protocol.ReadJSON(subCh, protocol.MsgAttachAck, &ack); err != nil {
-			_ = subCh.Close()
-			return nil, err
-		}
-		_ = subCh.SetDeadline(time.Time{})
-		if !ack.Accepted {
-			_ = subCh.Close()
-			return nil, fmt.Errorf("extra connection rejected: %s", ack.Message)
-		}
-		return subCh, nil
+		return a.attachExtraConn(raw, sessionSecret, transferID, connIndex)
 	}
+}
+
+func (a *App) attachExtraConn(raw net.Conn, sessionSecret []byte, transferID string, connIndex int) (net.Conn, error) {
+	subCh, err := crypto.WrapTLSClient(raw, handshake.DefaultHandshakeTimeout)
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	subEKM, err := subCh.ExportBindingMaterial()
+	if err != nil {
+		_ = subCh.Close()
+		return nil, err
+	}
+	mac := protocol.ComputeAttachMAC(sessionSecret, transferID, connIndex, subEKM)
+	_ = subCh.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := protocol.WriteJSON(subCh, protocol.MsgAttachData, protocol.AttachDataPayload{
+		TransferID: transferID,
+		ConnIndex:  connIndex,
+		AuthMACHex: mac,
+	}); err != nil {
+		_ = subCh.Close()
+		return nil, err
+	}
+	var ack protocol.AttachAckPayload
+	if err := protocol.ReadJSON(subCh, protocol.MsgAttachAck, &ack); err != nil {
+		_ = subCh.Close()
+		return nil, err
+	}
+	_ = subCh.SetDeadline(time.Time{})
+	if !ack.Accepted {
+		_ = subCh.Close()
+		return nil, fmt.Errorf("extra connection rejected: %s", ack.Message)
+	}
+	return subCh, nil
 }
 
 // ScanLAN listens for nearby discoverable SynAck devices for duration and stops cleanly.

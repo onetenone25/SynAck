@@ -36,24 +36,29 @@ type Config struct {
 	SanitizeLogs      bool           `json:"sanitize_logs"`      // default false
 	Language          string         `json:"language"`           // "zh" or "en"
 	AutoCheckUpdate   bool           `json:"auto_check_update"`  // default true: auto check GitHub Releases for clean updates
+	ListenPort        int            `json:"listen_port"`        // 0 = auto dynamic (49152-65535); 1-65535 = fixed port
+	EnableRendezvous  bool           `json:"enable_rendezvous"`  // default true: on-demand E2EE signaling for IPv6 firewall hole punching
+	RendezvousServers []string       `json:"rendezvous_servers,omitempty"`
 	STUNServers       []string       `json:"stun_servers,omitempty"`
 }
 
 // DefaultConfig returns conservative defaults per Section 18.
 func DefaultConfig() Config {
 	return Config{
-		SchemaVersion:   CurrentConfigSchemaVersion,
-		DeviceName:      platform.DefaultDeviceName(),
-		SaveDir:         platform.DefaultDownloadDir(),
-		Concurrency:     4,
-		ConflictPolicy:  ConflictRename,
-		EncryptFilename: true,
-		BrowserReceive:  true,
-		Discoverable:    false, // Hard rule: OFF by default!
-		LogLevel:        "detailed",
-		SanitizeLogs:    false,
-		Language:        "zh",
-		AutoCheckUpdate: true,
+		SchemaVersion:    CurrentConfigSchemaVersion,
+		DeviceName:       platform.DefaultDeviceName(),
+		SaveDir:          platform.DefaultDownloadDir(),
+		Concurrency:      4,
+		ConflictPolicy:   ConflictRename,
+		EncryptFilename:  true,
+		BrowserReceive:   true,
+		Discoverable:     false, // Hard rule: OFF by default!
+		LogLevel:         "detailed",
+		SanitizeLogs:     false,
+		Language:         "zh",
+		AutoCheckUpdate:  true,
+		ListenPort:       0,
+		EnableRendezvous: true,
 	}
 }
 
@@ -101,6 +106,9 @@ func (s *ConfigStore) Load() (Config, error) {
 	}
 	if cfg.ConflictPolicy != ConflictRename && cfg.ConflictPolicy != ConflictOverwrite {
 		cfg.ConflictPolicy = ConflictRename
+	}
+	if cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
+		cfg.ListenPort = 0
 	}
 
 	// Cross-version migration with backup (Section 13).

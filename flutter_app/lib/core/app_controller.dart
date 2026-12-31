@@ -31,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.3.0').toString(),
+        appVersion: (m['app_version'] ?? '0.3.5').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
@@ -54,6 +54,7 @@ class ReceiveSessionInfo {
     this.ipv6Count = 0,
     this.nat = '',
     this.codeError = '',
+    this.rendezvousEnabled = false,
   });
 
   final int tcpPort;
@@ -65,6 +66,7 @@ class ReceiveSessionInfo {
   final int ipv6Count;
   final String nat;
   final String codeError;
+  final bool rendezvousEnabled;
 }
 
 class ActiveProgress {
@@ -399,6 +401,7 @@ class AppController extends ChangeNotifier {
           ipv6Count: ((data['ipv6_count'] ?? 0) as num).toInt(),
           nat: (data['nat'] ?? '').toString(),
           codeError: (data['code_error'] ?? '').toString(),
+          rendezvousEnabled: data['rendezvous_enabled'] == true,
         );
         notifyListeners();
         _syncForegroundService(
