@@ -188,10 +188,15 @@ func TestStage2ServiceParallelResumeAndDirectory(t *testing.T) {
 
 	// Start a persistent listener that handles multiple consecutive transfers (interrupted + resumed + directory).
 	srvCtx, cancelSrv := context.WithCancel(context.Background())
-	defer cancelSrv()
+	srvDone := make(chan struct{})
+	defer func() {
+		cancelSrv()
+		<-srvDone
+	}()
 
 	ready := make(chan string, 1)
 	go func() {
+		defer close(srvDone)
 		_, _ = appB.ListenAndReceive(srvCtx, ReceiveConfig{
 			SaveDir:      saveDir,
 			Discoverable: false,
