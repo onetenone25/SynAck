@@ -6,6 +6,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"synack/internal/logx"
@@ -96,11 +97,15 @@ type DialRequest struct {
 	// Timeout is the per-attempt dial timeout (defaults to 10s).
 	Timeout time.Duration
 
+	// OnTierAttempt is optionally invoked right before each non-empty tier is attempted.
+	OnTierAttempt func(tier Tier, candidateCount int)
+
 	Logger *logx.Logger
 }
 
-// DialWithLadder walks the strictly ordered 4-tier ladder, recording every
-// attempt, and returns the first successful connection.
+// DialWithLadder walks the strictly ordered 4-tier ladder, racing candidates
+// concurrently within the same tier while never inverting cross-tier order,
+// recording every attempt, and returning the first successful connection.
 //
 // Order is non-invertible: TierIPv6Direct -> TierLANDirect -> TierSTUN ->
 // TierManual. On total failure it returns a structured *logx.AppError with code
@@ -116,16 +121,32 @@ func DialWithLadder(ctx context.Context, req DialRequest) (*DialResult, error) {
 	res := &DialResult{}
 	ordered := orderCandidates(req)
 
+	tierOrder := []Tier{TierIPv6Direct, TierLANDirect, TierSTUN, TierManual}
+	byTier := make(map[Tier][]Candidate, 4)
+	for _, c := range ordered {
+		byTier[c.Tier] = append(byTier[c.Tier], c)
+	}
+
 	// Lazily probe STUN ONLY if/when Tier 1 (IPv6) and Tier 2 (LAN) have failed
 	// and we actually reach Tier 3 (Hard Constraint #3 & #7: IPv6 direct makes
 	// zero external STUN requests).
 	stunProbed := false
 
-	for _, c := range ordered {
-		if c.Tier == TierSTUN && req.BypassSTUN {
+	for _, tier := range tierOrder {
+		cands := byTier[tier]
+		if len(cands) == 0 {
+			continue
+		}
+		if tier == TierSTUN && req.BypassSTUN {
 			continue // Tier 3 is skipped completely: zero STUN packets, zero dials.
 		}
-		if c.Tier == TierSTUN && !stunProbed && len(req.STUNServers) > 0 {
+		if ctx.Err() != nil {
+			break
+		}
+		if req.OnTierAttempt != nil {
+			req.OnTierAttempt(tier, len(cands))
+		}
+		if tier == TierSTUN && !stunProbed && len(req.STUNServers) > 0 {
 			stunProbed = true
 			if nat, err := ProbeNAT(ctx, req.STUNServers, req.STUNLocalPort); err == nil {
 				res.Report.PublicAddr = nat.PublicAddr
@@ -135,27 +156,80 @@ func DialWithLadder(ctx context.Context, req DialRequest) (*DialResult, error) {
 				req.Logger.Warn("netconnect", logx.ErrConnectFailed, "STUN 自探测失败，继续连接阶梯", map[string]any{"error": err.Error()})
 			}
 		}
-		conn, rec := dialCandidate(ctx, c, req.Timeout)
-		res.Report.Attempts = append(res.Report.Attempts, rec)
-		req.Logger.Info("netconnect", "dial attempt", map[string]any{
-			"tier":        c.Tier.String(),
-			"addr":        c.Addr,
-			"ok":          rec.Err == nil,
-			"duration_ms": rec.Duration.Milliseconds(),
-		})
-		if rec.Err == nil {
-			res.Conn = conn
-			res.Tier = c.Tier
-			res.Addr = c.Addr
-			res.DialDuration = rec.Duration
-			return res, nil
+
+		winConn, winRec, attempts := dialTier(ctx, cands, req.Timeout)
+		for _, rec := range attempts {
+			res.Report.Attempts = append(res.Report.Attempts, rec)
+			req.Logger.Info("netconnect", "dial attempt", map[string]any{
+				"tier":        rec.Tier.String(),
+				"addr":        rec.Addr,
+				"ok":          rec.Err == nil,
+				"duration_ms": rec.Duration.Milliseconds(),
+			})
 		}
-		if conn != nil {
-			_ = conn.Close()
+		if winConn != nil {
+			res.Conn = winConn
+			res.Tier = winRec.Tier
+			res.Addr = winRec.Addr
+			res.DialDuration = winRec.Duration
+			return res, nil
 		}
 	}
 
 	return res, buildAllFailedError(&res.Report)
+}
+
+// dialTier dials all candidates belonging to the same priority tier.
+// Single-candidate tiers dial directly; multi-candidate tiers race in parallel
+// and cancel remaining dials immediately upon the first success (turning a
+// dead primary IPv6 + live secondary IPv6 from ~10.3s into ~0.3s).
+func dialTier(ctx context.Context, cands []Candidate, timeout time.Duration) (net.Conn, AttemptRecord, []AttemptRecord) {
+	if len(cands) == 1 {
+		conn, rec := dialCandidate(ctx, cands[0], timeout)
+		if rec.Err != nil && conn != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+		return conn, rec, []AttemptRecord{rec}
+	}
+
+	tierCtx, tierCancel := context.WithCancel(ctx)
+	defer tierCancel()
+
+	attempts := make([]AttemptRecord, len(cands))
+	var (
+		mu      sync.Mutex
+		winConn net.Conn
+		winRec  AttemptRecord
+		wg      sync.WaitGroup
+	)
+
+	for i, cand := range cands {
+		wg.Add(1)
+		go func(idx int, c Candidate) {
+			defer wg.Done()
+			conn, rec := dialCandidate(tierCtx, c, timeout)
+			attempts[idx] = rec
+			if rec.Err != nil {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			mu.Lock()
+			if winConn == nil {
+				winConn = conn
+				winRec = rec
+				mu.Unlock()
+				tierCancel()
+				return
+			}
+			mu.Unlock()
+			_ = conn.Close()
+		}(i, cand)
+	}
+	wg.Wait()
+	return winConn, winRec, attempts
 }
 
 // dialCandidate performs one TCP dial bounded by timeout.

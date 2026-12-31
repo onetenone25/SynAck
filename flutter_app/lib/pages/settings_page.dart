@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/android_native.dart';
 import '../core/app_controller.dart';
 import '../l10n/strings.dart';
 import '../theme/synack_theme.dart';
@@ -28,6 +29,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _browserReceive = true;
   bool _sanitizeLogs = false;
   bool _autoUpdate = false;
+  bool _exportingDiag = false;
 
   @override
   void initState() {
@@ -134,6 +136,13 @@ class _SettingsPageState extends State<SettingsPage> {
                           ],
                         ],
                       ),
+                      if (Platform.isAndroid) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          '接收的文件与导出的诊断包都会自动保存至手机公共「Download/SynAck」目录，可在系统文件管理器中直接查看。',
+                          style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                        ),
+                      ],
                       const SizedBox(height: 14),
                       Text(s.t('settings.language'), style: theme.textTheme.labelMedium),
                       const SizedBox(height: 6),
@@ -248,17 +257,50 @@ class _SettingsPageState extends State<SettingsPage> {
                         runSpacing: 10,
                         children: [
                           OutlinedButton.icon(
-                            onPressed: () {
-                              final p = widget.ctrl.exportDiagnostics();
-                              if (p != null) {
-                                Clipboard.setData(ClipboardData(text: p));
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text('诊断包已导出，路径已复制：$p')),
-                                );
-                              }
-                            },
-                            icon: const Icon(Icons.archive_outlined, size: 17),
-                            label: Text(s.t('settings.export_diag')),
+                            onPressed: _exportingDiag
+                                ? null
+                                : () async {
+                                    setState(() => _exportingDiag = true);
+                                    try {
+                                      final p = await widget.ctrl.exportDiagnostics();
+                                      if (p != null && context.mounted) {
+                                        await Clipboard.setData(ClipboardData(text: p));
+                                        if (!context.mounted) return;
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          SnackBar(
+                                            content: Text('诊断包已导出至：$p（路径已复制）'),
+                                            duration: const Duration(seconds: 6),
+                                            action: SnackBarAction(
+                                              label: '打开目录',
+                                              onPressed: () async {
+                                                try {
+                                                  if (Platform.isAndroid) {
+                                                    await AndroidNative.openDownloadsFolder();
+                                                  } else if (Platform.isWindows) {
+                                                    await Process.start('explorer.exe', ['/select,', p]);
+                                                  } else if (Platform.isLinux) {
+                                                    await Process.start('xdg-open', [File(p).parent.path]);
+                                                  }
+                                                } catch (_) {}
+                                              },
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _exportingDiag = false);
+                                      }
+                                    }
+                                  },
+                            icon: _exportingDiag
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.archive_outlined, size: 17),
+                            label: Text(_exportingDiag ? '正在导出...' : s.t('settings.export_diag')),
                           ),
                           OutlinedButton.icon(
                             onPressed: () {

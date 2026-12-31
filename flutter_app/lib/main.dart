@@ -151,6 +151,7 @@ class _SynAckShellState extends State<_SynAckShell> {
                 children: [
                   _buildDesktopTopBar(context, ctrl, s),
                   Divider(height: 1, thickness: 1, color: context.palette.outlineVariant),
+                  if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
                   Expanded(child: page),
                 ],
               ),
@@ -162,7 +163,12 @@ class _SynAckShellState extends State<_SynAckShell> {
 
     return Scaffold(
       appBar: _buildMobileAppBar(context, ctrl, s),
-      body: page,
+      body: Column(
+        children: [
+          if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
+          Expanded(child: page),
+        ],
+      ),
       bottomNavigationBar: Container(
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: context.palette.outlineVariant)),
@@ -401,6 +407,57 @@ class _SynAckShellState extends State<_SynAckShell> {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLiveActivityBanner(BuildContext context, AppController ctrl, S s) {
+    final theme = Theme.of(context);
+    final pal = context.palette;
+    final active = ctrl.activeProgress;
+    final text = active != null && active.state != 'completed'
+        ? '${active.fileName} · ${active.percent.toStringAsFixed(1)}% · ${active.speedMbps.toStringAsFixed(1)} MB/s'
+        : (ctrl.statusMessage.isNotEmpty ? ctrl.statusMessage : '正在处理连接...');
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: pal.surfaceLow,
+        border: Border(bottom: BorderSide(color: pal.outlineVariant)),
+      ),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: theme.colorScheme.primary,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w500),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (ctrl.sending || (active != null && active.state != 'completed')) ...[
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: ctrl.cancelTransfer,
+              style: TextButton.styleFrom(
+                foregroundColor: theme.colorScheme.error,
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              ),
+              child: Text(s.t('files.cancel')),
+            ),
+          ],
         ],
       ),
     );

@@ -121,8 +121,10 @@ type RemoteSendConfig struct {
 // handshake peer's public key to the one embedded in the signed Connect Code, and
 // then transfers the given files/directories over the verified session.
 func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []string, scfg RemoteSendConfig, verifyFn handshake.VerifyFunc) (manifest.Manifest, *netconnect.DialReport, error) {
+	a.setState(StateConnected, "正在解析连接码...")
 	code, err := connectcode.ParseBase32(codeText, time.Now())
 	if err != nil {
+		a.Logger.Warn("service", logx.ErrHandshakeProtocol, "connect code parse failed", map[string]any{"error": err.Error()})
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
 		return manifest.Manifest{}, nil, err
@@ -132,6 +134,11 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 	if scfg.ManualAddr = strings.TrimSpace(scfg.ManualAddr); scfg.ManualAddr != "" {
 		candidates = append(candidates, netconnect.Candidate{Tier: netconnect.TierManual, Addr: scfg.ManualAddr, Label: "manual"})
 	}
+	a.Logger.Info("service", "dialing connect code candidates", map[string]any{
+		"candidate_count": len(candidates),
+		"bypass_stun":     scfg.BypassSTUN,
+		"path_count":      len(paths),
+	})
 
 	dialRes, err := netconnect.DialWithLadder(ctx, netconnect.DialRequest{
 		Candidates:    candidates,
@@ -139,7 +146,10 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 		STUNLocalPort: 0,
 		BypassSTUN:    scfg.BypassSTUN,
 		Timeout:       handshake.DefaultConnectTimeout,
-		Logger:        a.Logger,
+		OnTierAttempt: func(tier netconnect.Tier, count int) {
+			a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
+		},
+		Logger: a.Logger,
 	})
 	if err != nil {
 		a.setState(StateFailed, err.Error())

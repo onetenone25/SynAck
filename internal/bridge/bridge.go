@@ -64,6 +64,7 @@ type Bridge struct {
 	mu         sync.Mutex
 	closed     bool
 	rxCancel   context.CancelFunc
+	sendCancel context.CancelFunc
 	activeCtrl *transfer.Controller
 	webdropSrv *webdrop.Server
 
@@ -96,6 +97,23 @@ func New(dataDir string) (*Bridge, error) {
 		pendingPrompt: make(map[string]chan bool),
 	}
 
+	app.OnReceiveCompleted = func(rec store.HistoryRecord, files []transfer.ReceivedFile) {
+		fileList := make([]map[string]any, 0, len(files))
+		for _, f := range files {
+			fileList = append(fileList, map[string]any{
+				"saved_path": f.SavedPath,
+				"rel_path":   f.RelPath,
+				"size":       f.Size,
+			})
+		}
+		b.pushEvent("receive_completed", map[string]any{
+			"history_id": rec.ID,
+			"peer_name":  rec.PeerName,
+			"file_name":  rec.FileName,
+			"files":      fileList,
+		})
+	}
+
 	evCh, unsub := app.Subscribe()
 	b.unsub = unsub
 	go b.forwardEvents(evCh)
@@ -113,6 +131,8 @@ func (b *Bridge) Close() error {
 	b.closed = true
 	rxCancel := b.rxCancel
 	b.rxCancel = nil
+	sendCancel := b.sendCancel
+	b.sendCancel = nil
 	ctrl := b.activeCtrl
 	b.activeCtrl = nil
 	srv := b.webdropSrv
@@ -121,6 +141,9 @@ func (b *Bridge) Close() error {
 
 	if rxCancel != nil {
 		rxCancel()
+	}
+	if sendCancel != nil {
+		sendCancel()
 	}
 	if ctrl != nil {
 		ctrl.Cancel()
@@ -264,6 +287,8 @@ func (b *Bridge) Handle(reqJSON string) string {
 		return b.cmdRemoveTrusted(req.Args)
 	case "list_history":
 		return encodeOK(b.App.HistoryStore.List())
+	case "update_history_location":
+		return b.cmdUpdateHistoryLocation(req.Args)
 	case "remove_history":
 		return b.cmdRemoveHistory(req.Args)
 	case "clear_history":
@@ -294,7 +319,11 @@ func (b *Bridge) Handle(reqJSON string) string {
 		b.stopBrowserShare()
 		return encodeOK(map[string]any{"stopped": true})
 	case "export_diagnostics":
-		out, err := b.App.ExportDiagnostics("")
+		var args struct {
+			OutputPath string `json:"output_path"`
+		}
+		_ = json.Unmarshal(req.Args, &args)
+		out, err := b.App.ExportDiagnostics(strings.TrimSpace(args.OutputPath))
 		if err != nil {
 			return encodeErr(err)
 		}
@@ -379,6 +408,21 @@ func (b *Bridge) cmdRemoveTrusted(raw json.RawMessage) string {
 	return encodeOK(b.App.TrustStore.List())
 }
 
+func (b *Bridge) cmdUpdateHistoryLocation(raw json.RawMessage) string {
+	var args struct {
+		ID         string `json:"id"`
+		LocalPath  string `json:"local_path"`
+		ContentURI string `json:"content_uri"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.ID) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "记录 ID 不能为空", "", err))
+	}
+	if err := b.App.HistoryStore.UpdateLocation(strings.TrimSpace(args.ID), strings.TrimSpace(args.LocalPath), strings.TrimSpace(args.ContentURI)); err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(b.App.HistoryStore.List())
+}
+
 func (b *Bridge) cmdRemoveHistory(raw json.RawMessage) string {
 	var args struct {
 		ID string `json:"id"`
@@ -424,48 +468,62 @@ func (b *Bridge) cmdStartReceive(raw json.RawMessage) string {
 
 	b.stopReceiving()
 	ctx, cancel := context.WithCancel(context.Background())
-	ctrl := transfer.NewController()
 
 	b.mu.Lock()
 	b.rxCancel = cancel
-	b.activeCtrl = ctrl
 	b.mu.Unlock()
 
 	go func() {
 		_, err := b.App.ListenAndReceive(ctx, service.ReceiveConfig{
 			Discoverable:      args.Discoverable,
 			ForceRemoteVerify: args.Remote,
-			Controller:        ctrl,
+			NewController: func() *transfer.Controller {
+				ctrl := transfer.NewController()
+				b.mu.Lock()
+				b.activeCtrl = ctrl
+				b.mu.Unlock()
+				return ctrl
+			},
 			OnListening: func(_ string, tcpPort int) {
-				payload := map[string]any{
+				b.pushEvent("receive_listening", map[string]any{
 					"tcp_port":     tcpPort,
 					"discoverable": args.Discoverable,
 					"remote":       args.Remote,
-				}
-				code, cands, nat, cerr := b.App.GenerateConnectCode(tcpPort, service.RemoteCodeOptions{
-					EnableSTUN: args.Remote,
-					BypassSTUN: !args.Remote,
 				})
-				if cerr != nil {
-					payload["code_error"] = cerr.Error()
-				} else if code != nil {
-					base32Code, _ := code.EncodeBase32()
-					v6Count := 0
-					for _, c := range cands {
-						if c.Tier == netconnect.TierIPv6Direct {
-							v6Count++
+				go func() {
+					payload := map[string]any{
+						"tcp_port":     tcpPort,
+						"discoverable": args.Discoverable,
+						"remote":       args.Remote,
+					}
+					code, cands, nat, cerr := b.App.GenerateConnectCode(tcpPort, service.RemoteCodeOptions{
+						EnableSTUN: args.Remote,
+						BypassSTUN: !args.Remote,
+					})
+					if ctx.Err() != nil {
+						return
+					}
+					if cerr != nil {
+						payload["code_error"] = cerr.Error()
+					} else if code != nil {
+						base32Code, _ := code.EncodeBase32()
+						v6Count := 0
+						for _, c := range cands {
+							if c.Tier == netconnect.TierIPv6Direct {
+								v6Count++
+							}
+						}
+						payload["base32_code"] = base32Code
+						payload["short_code_12"] = code.ShortCode12()
+						payload["expires_at"] = code.ExpiresAt.UTC().Format(time.RFC3339)
+						payload["candidate_count"] = len(cands)
+						payload["ipv6_count"] = v6Count
+						if nat != nil {
+							payload["nat"] = string(nat.Classification)
 						}
 					}
-					payload["base32_code"] = base32Code
-					payload["short_code_12"] = code.ShortCode12()
-					payload["expires_at"] = code.ExpiresAt.UTC().Format(time.RFC3339)
-					payload["candidate_count"] = len(cands)
-					payload["ipv6_count"] = v6Count
-					if nat != nil {
-						payload["nat"] = string(nat.Classification)
-					}
-				}
-				b.pushEvent("receive_ready", payload)
+					b.pushEvent("receive_ready", payload)
+				}()
 			},
 			Verify:         b.requestVerify,
 			AcceptManifest: b.requestOffer,
@@ -492,20 +550,31 @@ func (b *Bridge) cmdSendPaths(raw json.RawMessage) string {
 		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "请提供目标地址/连接码以及要发送的文件路径", "", nil))
 	}
 
+	sendCtx, sendCancel := context.WithCancel(context.Background())
 	ctrl := transfer.NewController()
 	b.mu.Lock()
+	if b.sendCancel != nil {
+		b.sendCancel()
+	}
+	b.sendCancel = sendCancel
 	b.activeCtrl = ctrl
 	b.mu.Unlock()
 
 	isDirect := isDirectHostPort(target)
 	go func() {
+		defer func() {
+			sendCancel()
+			b.mu.Lock()
+			b.sendCancel = nil
+			b.mu.Unlock()
+		}()
 		var err error
 		if isDirect {
-			_, err = b.App.SendPaths(context.Background(), target, args.Paths, service.SendConfig{
+			_, err = b.App.SendPaths(sendCtx, target, args.Paths, service.SendConfig{
 				Controller: ctrl,
 			}, b.requestVerify)
 		} else {
-			_, _, err = b.App.SendWithConnectCode(context.Background(), target, args.Paths, service.RemoteSendConfig{
+			_, _, err = b.App.SendWithConnectCode(sendCtx, target, args.Paths, service.RemoteSendConfig{
 				Controller: ctrl,
 				BypassSTUN: args.BypassSTUN,
 			}, b.requestVerify)
@@ -529,9 +598,13 @@ func (b *Bridge) cmdSendPaths(raw json.RawMessage) string {
 func (b *Bridge) cmdControlTransfer(action string) string {
 	b.mu.Lock()
 	ctrl := b.activeCtrl
+	sendCancel := b.sendCancel
 	b.mu.Unlock()
+	if action == "cancel" && sendCancel != nil {
+		sendCancel()
+	}
 	if ctrl == nil {
-		return encodeOK(map[string]any{"active": false})
+		return encodeOK(map[string]any{"active": sendCancel != nil && action == "cancel"})
 	}
 	switch action {
 	case "pause":

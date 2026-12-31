@@ -10,6 +10,7 @@ import (
 	"synack/internal/discovery"
 	"synack/internal/handshake"
 	"synack/internal/manifest"
+	"synack/internal/store"
 )
 
 func TestBridgeInfoAndConfig(t *testing.T) {
@@ -137,5 +138,39 @@ func TestSerializePeersIncludesValidTCPPortAndAddr(t *testing.T) {
 	}
 	if !isDirectHostPort(dtos[0].Addr) {
 		t.Fatalf("expected %q to be recognized as direct host:port", dtos[0].Addr)
+	}
+}
+
+func TestUpdateHistoryLocation(t *testing.T) {
+	b, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("bridge.New failed: %v", err)
+	}
+	defer b.Close()
+
+	rec := store.HistoryRecord{
+		ID:        "20261231231500.000001",
+		Direction: "receive",
+		PeerName:  "PC-Home",
+		FileName:  "photo.jpg",
+		LocalPath: "/private/Downloads/photo.jpg",
+		Status:    "completed",
+	}
+	if err := b.App.HistoryStore.Add(rec); err != nil {
+		t.Fatalf("add history: %v", err)
+	}
+
+	resp := b.Handle(`{"cmd":"update_history_location","args":{"id":"20261231231500.000001","local_path":"/storage/emulated/0/Download/SynAck/photo.jpg","content_uri":"content://media/external/downloads/42"}}`)
+	var env Envelope
+	if err := json.Unmarshal([]byte(resp), &env); err != nil || !env.OK {
+		t.Fatalf("update_history_location failed: %s", resp)
+	}
+
+	list := b.App.HistoryStore.List()
+	if len(list) != 1 {
+		t.Fatalf("expected 1 history record, got %d", len(list))
+	}
+	if list[0].LocalPath != "/storage/emulated/0/Download/SynAck/photo.jpg" || list[0].ContentURI != "content://media/external/downloads/42" {
+		t.Fatalf("history location not updated: %+v", list[0])
 	}
 }

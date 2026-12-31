@@ -83,6 +83,11 @@ type App struct {
 	// storage into the public system Download/SynAck folder via MediaStore).
 	OnFileReceived func(localPath, relPath string) (displayPath, contentURI string, err error)
 
+	// OnReceiveCompleted is an optional hook invoked right after a completed receive
+	// is recorded in HistoryStore (used by the FFI bridge to notify Flutter Android
+	// to export received files to MediaStore Download/SynAck and update history).
+	OnReceiveCompleted func(rec store.HistoryRecord, files []transfer.ReceivedFile)
+
 	mu          sync.RWMutex
 	state       State
 	subscribers map[int]chan Event
@@ -241,6 +246,7 @@ type ReceiveConfig struct {
 	Concurrency      int // 0 => use Config.Concurrency (default 4)
 	RateLimitBPS     int64
 	Controller       *transfer.Controller
+	NewController    func() *transfer.Controller // Optional per-transfer controller factory (prevents one cancel from poisoning subsequent receives)
 	Verify           handshake.VerifyFunc
 	AcceptManifest   func(ctx context.Context, peerName string, m manifest.Manifest) (bool, error)
 	OnListening      func(addr string, tcpPort int)
@@ -381,6 +387,10 @@ func (a *App) dispatchIncomingConn(
 	// Step 1: Establish TLS 1.3 and inspect first frame (MsgHello vs MsgAttachData).
 	ch, err := crypto.WrapTLSServer(raw, handshake.DefaultHandshakeTimeout)
 	if err != nil {
+		a.Logger.Warn("service", logx.ErrTLSHandshakeFailed, "incoming connection failed TLS 1.3 server handshake", map[string]any{
+			"remote_addr": fmt.Sprint(raw.RemoteAddr()),
+			"error":       err.Error(),
+		})
 		_ = raw.Close()
 		return nil, false, err
 	}
@@ -389,6 +399,10 @@ func (a *App) dispatchIncomingConn(
 	firstFrame, err := protocol.ReadFrame(ch)
 	_ = ch.SetDeadline(time.Time{})
 	if err != nil {
+		a.Logger.Warn("service", logx.ErrFrameInvalid, "incoming connection closed before initial frame", map[string]any{
+			"remote_addr": fmt.Sprint(ch.RemoteAddr()),
+			"error":       err.Error(),
+		})
 		_ = ch.Close()
 		return nil, false, err
 	}
@@ -442,12 +456,17 @@ func (a *App) dispatchIncomingConn(
 		}
 	}()
 
+	ctrl := rcfg.Controller
+	if rcfg.NewController != nil {
+		ctrl = rcfg.NewController()
+	}
+
 	res, err := transfer.Receive(ctx, hs.Channel, transfer.ReceiveOptions{
 		SaveDir:           saveDir,
 		SourceFingerprint: hs.PeerFingerprint,
 		ConflictPolicy:    a.Config.ConflictPolicy,
 		Concurrency:       concurrency,
-		Controller:        rcfg.Controller,
+		Controller:        ctrl,
 		RateLimitBPS:      rcfg.RateLimitBPS,
 		ExtraConns:        extraCh,
 		Logger:            a.Logger,
@@ -495,7 +514,10 @@ func (a *App) dispatchIncomingConn(
 		}
 	}
 
-	a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, res, firstContentURI, nil)
+	rec := a.recordReceiveHistory(hs.PeerDeviceID, hs.PeerName, hs.PeerFingerprint, res, firstContentURI, nil)
+	if a.OnReceiveCompleted != nil && res != nil {
+		a.OnReceiveCompleted(rec, res.Files)
+	}
 	a.setState(StateCompleted, fmt.Sprintf("接收完成: %s", res.SavedPath))
 	return res, true, nil
 }

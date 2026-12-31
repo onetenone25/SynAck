@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'android_native.dart';
 import 'synack_ffi.dart';
 
 class DeviceInfo {
@@ -30,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.2.0').toString(),
+        appVersion: (m['app_version'] ?? '0.2.2').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
@@ -138,10 +139,18 @@ class AppController extends ChangeNotifier {
   bool scanning = false;
   bool discoverable = false;
   bool receivingRemote = false;
+  bool generatingCode = false;
+  bool sending = false;
+  int? listeningPort;
+  String manualTarget = '';
+
   ReceiveSessionInfo? receiveInfo;
   ActiveProgress? activeProgress;
   bool isPaused = false;
   String statusMessage = '';
+
+  DateTime _lastNotifUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _fgActive = false;
 
   // UI callbacks registered by the root shell to show modals/snackbars.
   void Function(VerifyPrompt prompt)? onVerifyPrompt;
@@ -150,6 +159,16 @@ class AppController extends ChangeNotifier {
   void Function(String message)? onInfoNotice;
 
   String get language => (config['language'] ?? 'zh').toString();
+
+  bool get isConnectingOrActive {
+    final st = info?.state ?? 'idle';
+    return sending ||
+        generatingCode ||
+        st == 'connected' ||
+        st == 'handshaking' ||
+        st == 'awaiting_verify' ||
+        st == 'transferring';
+  }
 
   Future<void> initialize() async {
     try {
@@ -197,6 +216,56 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _syncForegroundService({String? title, String? text, int progress = -1, int max = 100}) {
+    if (!Platform.isAndroid) return;
+    final st = info?.state ?? 'idle';
+    final shouldRun = discoverable ||
+        receivingRemote ||
+        sending ||
+        st == 'connected' ||
+        st == 'handshaking' ||
+        st == 'awaiting_verify' ||
+        st == 'transferring';
+
+    if (!shouldRun) {
+      if (_fgActive) {
+        _fgActive = false;
+        AndroidNative.stopForegroundService();
+      }
+      return;
+    }
+
+    final effTitle = title ?? '握手 SynAck';
+    final effText = text ??
+        (statusMessage.isNotEmpty
+            ? statusMessage
+            : (receivingRemote
+                ? '正在等待异地连接码接入'
+                : (discoverable ? '正在等待局域网连接' : '正在传输文件')));
+
+    if (!_fgActive) {
+      _fgActive = true;
+      _lastNotifUpdate = DateTime.now();
+      AndroidNative.startForegroundService(
+        title: effTitle,
+        text: effText,
+        progress: progress,
+        max: max,
+      );
+    } else {
+      final now = DateTime.now();
+      if (progress < 0 || now.difference(_lastNotifUpdate).inMilliseconds >= 500) {
+        _lastNotifUpdate = now;
+        AndroidNative.updateForegroundService(
+          title: effTitle,
+          text: effText,
+          progress: progress,
+          max: max,
+        );
+      }
+    }
+  }
+
   void _handleEvent(Map<String, dynamic> pkt) {
     final type = (pkt['type'] ?? '').toString();
     final data = pkt['data'] is Map<String, dynamic>
@@ -224,14 +293,18 @@ class AppController extends ChangeNotifier {
           if (st != 'transferring') {
             isPaused = false;
           }
+          if (st == 'completed' || st == 'failed' || st == 'cancelled') {
+            activeProgress = null;
+          }
           refreshAll();
         } else {
           notifyListeners();
         }
+        _syncForegroundService();
         break;
 
       case 'progress':
-        activeProgress = ActiveProgress(
+        final prog = ActiveProgress(
           fileName: (data['file_name'] ?? '').toString(),
           state: (data['state'] ?? 'transferring').toString(),
           percent: ((data['percent'] ?? 0) as num).toDouble(),
@@ -240,7 +313,14 @@ class AppController extends ChangeNotifier {
           totalBytes: ((data['total_bytes'] ?? 0) as num).toInt(),
           activeConns: ((data['active_conns'] ?? 1) as num).toInt(),
         );
+        activeProgress = prog;
         notifyListeners();
+        _syncForegroundService(
+          title: '握手 SynAck · 传输中',
+          text: '${prog.fileName} · ${prog.percent.toStringAsFixed(1)}% · ${prog.speedMbps.toStringAsFixed(1)} MB/s',
+          progress: prog.percent.round().clamp(0, 100),
+          max: 100,
+        );
         break;
 
       case 'peer_list':
@@ -253,7 +333,17 @@ class AppController extends ChangeNotifier {
         notifyListeners();
         break;
 
+      case 'receive_listening':
+        listeningPort = ((data['tcp_port'] ?? 0) as num).toInt();
+        if (data['remote'] == true) {
+          statusMessage = '端口 $listeningPort 已监听，正在检测公网地址并生成连接码...';
+        }
+        notifyListeners();
+        _syncForegroundService();
+        break;
+
       case 'receive_ready':
+        generatingCode = false;
         receiveInfo = ReceiveSessionInfo(
           tcpPort: ((data['tcp_port'] ?? 0) as num).toInt(),
           discoverable: data['discoverable'] == true,
@@ -266,6 +356,25 @@ class AppController extends ChangeNotifier {
           codeError: (data['code_error'] ?? '').toString(),
         );
         notifyListeners();
+        _syncForegroundService(
+          text: receiveInfo!.remote
+              ? '等待连接码接入（端口 ${receiveInfo!.tcpPort}）'
+              : '可被发现已开启（端口 ${receiveInfo!.tcpPort}）',
+        );
+        break;
+
+      case 'receive_completed':
+        final historyId = (data['history_id'] ?? '').toString();
+        final fileName = (data['file_name'] ?? '').toString();
+        final rawFiles = data['files'] is List ? (data['files'] as List) : const [];
+        if (Platform.isAndroid && rawFiles.isNotEmpty) {
+          _exportReceivedFilesToPublicDownloads(historyId, fileName, rawFiles);
+        } else {
+          refreshAll();
+          if (fileName.isNotEmpty) {
+            onInfoNotice?.call('已接收完成：$fileName');
+          }
+        }
         break;
 
       case 'verify_request':
@@ -291,6 +400,8 @@ class AppController extends ChangeNotifier {
         break;
 
       case 'send_done':
+        sending = false;
+        activeProgress = null;
         if (data['ok'] == true) {
           onInfoNotice?.call((data['message'] ?? '传输完成').toString());
         } else if (data['error'] is Map<String, dynamic>) {
@@ -303,49 +414,144 @@ class AppController extends ChangeNotifier {
           );
         }
         refreshAll();
+        _syncForegroundService();
         break;
 
       case 'error':
+        generatingCode = false;
         final code = (data['code'] ?? '').toString();
         onErrorNotice?.call(
           code.isEmpty ? '操作失败' : '操作失败 ($code)',
           (data['message'] ?? '未知错误').toString(),
           data['suggestion']?.toString(),
         );
+        notifyListeners();
+        _syncForegroundService();
         break;
     }
+  }
+
+  Future<void> _exportReceivedFilesToPublicDownloads(
+    String historyId,
+    String fileName,
+    List<dynamic> rawFiles,
+  ) async {
+    String firstDisplayPath = '';
+    String firstContentUri = '';
+    int exportedCount = 0;
+
+    for (final item in rawFiles) {
+      if (item is! Map) continue;
+      final savedPath = (item['saved_path'] ?? '').toString();
+      final relPath = (item['rel_path'] ?? '').toString();
+      if (savedPath.isEmpty) continue;
+
+      final normRel = relPath.replaceAll('\\', '/').replaceAll(RegExp(r'^/+'), '');
+      final parts = normRel.split('/').where((s) => s.isNotEmpty).toList();
+      final displayName = parts.isNotEmpty ? parts.last : savedPath.split(RegExp(r'[/\\]')).last;
+      final subDir = parts.length > 1 ? parts.sublist(0, parts.length - 1).join('/') : '';
+      final relDir = subDir.isEmpty ? 'Download/SynAck' : 'Download/SynAck/$subDir';
+
+      try {
+        final exp = await AndroidNative.exportToDownloads(
+          srcPath: savedPath,
+          displayName: displayName,
+          relDir: relDir,
+          deleteSource: true,
+        );
+        exportedCount++;
+        if (firstDisplayPath.isEmpty) {
+          firstDisplayPath = exp.displayPath;
+          firstContentUri = exp.contentUri;
+        }
+      } catch (_) {
+        // Keep local private copy if MediaStore export fails on a specific file.
+      }
+    }
+
+    if (historyId.isNotEmpty && (firstDisplayPath.isNotEmpty || firstContentUri.isNotEmpty)) {
+      _ffi?.call('update_history_location', {
+        'id': historyId,
+        'local_path': firstDisplayPath,
+        'content_uri': firstContentUri,
+      });
+    }
+    refreshAll();
+
+    if (exportedCount > 0) {
+      final label = fileName.isNotEmpty ? fileName : '$exportedCount 个文件';
+      onInfoNotice?.call('已保存到手机「Download/SynAck」：$label');
+    }
+  }
+
+  /// Migrates a legacy Android private-storage received file into public
+  /// Download/SynAck so the user can open it via Android's native Intent.
+  Future<AndroidExportResult?> migrateHistoryFileToDownloads(
+    String id,
+    String localPath,
+    String fileName,
+  ) async {
+    if (!Platform.isAndroid || localPath.isEmpty) return null;
+    final f = File(localPath);
+    if (!await f.exists()) return null;
+    final exp = await AndroidNative.exportToDownloads(
+      srcPath: localPath,
+      displayName: fileName.isNotEmpty ? fileName : localPath.split('/').last,
+      relDir: 'Download/SynAck',
+      deleteSource: true,
+    );
+    if (id.isNotEmpty) {
+      _ffi?.call('update_history_location', {
+        'id': id,
+        'local_path': exp.displayPath,
+        'content_uri': exp.contentUri,
+      });
+      refreshAll();
+    }
+    return exp;
   }
 
   void setDiscoverable(bool on) {
     if (_ffi == null) return;
     discoverable = on;
     receivingRemote = false;
+    generatingCode = false;
     if (!on) {
       _ffi!.call('stop_receive');
       receiveInfo = null;
+      listeningPort = null;
       notifyListeners();
+      _syncForegroundService();
       return;
     }
     _ffi!.call('start_receive', {'discoverable': true, 'remote': false});
     notifyListeners();
+    _syncForegroundService(text: '正在开启局域网可被发现...');
   }
 
   void startRemoteReceive() {
     if (_ffi == null) return;
     discoverable = false;
     receivingRemote = true;
+    generatingCode = true;
     receiveInfo = null;
+    listeningPort = null;
+    statusMessage = '正在检测网络并生成异地连接码...';
     _ffi!.call('start_receive', {'discoverable': false, 'remote': true});
     notifyListeners();
+    _syncForegroundService(text: '正在生成异地连接码并等待接入...');
   }
 
   void stopReceive() {
     if (_ffi == null) return;
     discoverable = false;
     receivingRemote = false;
+    generatingCode = false;
     receiveInfo = null;
+    listeningPort = null;
     _ffi!.call('stop_receive');
     notifyListeners();
+    _syncForegroundService();
   }
 
   void scanLAN() {
@@ -357,13 +563,26 @@ class AppController extends ChangeNotifier {
 
   void sendPaths(String target, List<String> paths, {bool bypassStun = false}) {
     if (_ffi == null) return;
+    sending = true;
+    statusMessage = '正在解析目标并建立加密连接...';
+    notifyListeners();
+    _syncForegroundService(text: '正在建立加密连接并发送文件...');
+
     final res = _ffi!.call('send_paths', {
       'target': target,
       'paths': paths,
       'bypass_stun': bypassStun,
     });
     if (res['ok'] != true) {
-      onErrorNotice?.call('发送失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+      sending = false;
+      statusMessage = '';
+      notifyListeners();
+      _syncForegroundService();
+      onErrorNotice?.call(
+        '发送失败',
+        (res['error'] ?? '').toString(),
+        res['suggestion']?.toString(),
+      );
     }
   }
 
@@ -379,6 +598,10 @@ class AppController extends ChangeNotifier {
 
   void cancelTransfer() {
     _ffi?.call('cancel_transfer');
+    if (sending) {
+      statusMessage = '正在取消连接/传输...';
+      notifyListeners();
+    }
   }
 
   void respondVerify(String requestId, bool accepted) {
@@ -429,12 +652,43 @@ class AppController extends ChangeNotifier {
     return false;
   }
 
-  String? exportDiagnostics() {
+  /// Exports a diagnostic zip bundle (never contains keys or file contents).
+  /// On Android, automatically streams the zip into public Download/SynAck via
+  /// MediaStore and deletes the inaccessible private copy.
+  Future<String?> exportDiagnostics() async {
     final res = _ffi?.call('export_diagnostics');
-    if (res != null && res['ok'] == true && res['data'] is Map) {
-      return (res['data'] as Map)['path']?.toString();
+    if (res == null || res['ok'] != true || res['data'] is! Map) {
+      onErrorNotice?.call(
+        '导出诊断包失败',
+        (res?['error'] ?? '无法生成诊断包').toString(),
+        res?['suggestion']?.toString(),
+      );
+      return null;
     }
-    return null;
+    final rawPath = (res['data'] as Map)['path']?.toString() ?? '';
+    if (rawPath.isEmpty) return null;
+
+    if (Platform.isAndroid) {
+      try {
+        final fileName = rawPath.split(RegExp(r'[/\\]')).last;
+        final exported = await AndroidNative.exportToDownloads(
+          srcPath: rawPath,
+          displayName: fileName,
+          relDir: 'Download/SynAck',
+          mimeType: 'application/zip',
+          deleteSource: true,
+        );
+        return exported.displayPath;
+      } catch (e) {
+        onErrorNotice?.call(
+          '导出诊断包到下载目录失败',
+          e.toString(),
+          '请检查手机剩余存储空间后重试',
+        );
+        return null;
+      }
+    }
+    return rawPath;
   }
 
   void markRepro() {
@@ -454,6 +708,10 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_fgActive) {
+      _fgActive = false;
+      AndroidNative.stopForegroundService();
+    }
     _sub?.cancel();
     _ffi?.dispose();
     super.dispose();

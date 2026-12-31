@@ -102,17 +102,16 @@ func (a *App) SaveConfig(cfg store.Config) error {
 	return nil
 }
 
-func (a *App) recordReceiveHistory(peerID, peerName, peerFP string, res *transfer.ReceiveResult, contentURI string, err error) {
-	if a.HistoryStore == nil {
-		return
-	}
+func (a *App) recordReceiveHistory(peerID, peerName, peerFP string, res *transfer.ReceiveResult, contentURI string, err error) store.HistoryRecord {
+	now := time.Now().UTC()
 	rec := store.HistoryRecord{
+		ID:              now.Format("20060102150405.000000"),
 		Direction:       "receive",
 		PeerDeviceID:    peerID,
 		PeerName:        peerName,
 		PeerFingerprint: peerFP,
 		ContentURI:      contentURI,
-		Timestamp:       time.Now().UTC(),
+		Timestamp:       now,
 	}
 	if err != nil {
 		rec.Status = "failed"
@@ -127,7 +126,10 @@ func (a *App) recordReceiveHistory(peerID, peerName, peerFP string, res *transfe
 		rec.FileHash = res.FileHash
 		rec.DurationMs = res.Duration.Milliseconds()
 	}
-	_ = a.HistoryStore.Add(rec)
+	if a.HistoryStore != nil {
+		_ = a.HistoryStore.Add(rec)
+	}
+	return rec
 }
 
 func (a *App) recordSendHistory(peerID, peerName, peerFP string, m manifest.Manifest, localPath string, dur time.Duration, err error) {

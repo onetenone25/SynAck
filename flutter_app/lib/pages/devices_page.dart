@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,8 +20,14 @@ class DevicesPage extends StatefulWidget {
 }
 
 class _DevicesPageState extends State<DevicesPage> {
-  final _targetController = TextEditingController();
+  late final TextEditingController _targetController;
   bool _bypassStun = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _targetController = TextEditingController(text: widget.ctrl.manualTarget);
+  }
 
   @override
   void dispose() {
@@ -28,21 +36,63 @@ class _DevicesPageState extends State<DevicesPage> {
   }
 
   Future<void> _pickAndSendFile(String target) async {
-    final res = await FilePicker.platform.pickFiles(allowMultiple: true);
-    if (res == null || res.files.isEmpty) return;
-    final paths = res.paths.whereType<String>().where((p) => p.isNotEmpty).toList();
-    if (paths.isEmpty) return;
-    widget.ctrl.sendPaths(target, paths, bypassStun: _bypassStun);
+    try {
+      final res = await FilePicker.platform.pickFiles(allowMultiple: true);
+      if (res == null || res.files.isEmpty) return;
+      final paths = res.paths.whereType<String>().where((p) => p.isNotEmpty).toList();
+      if (paths.isEmpty) {
+        widget.ctrl.onErrorNotice?.call(
+          '无法读取所选文件',
+          '系统文件选择器未返回可用的本地文件路径（可能是云盘虚拟文件或受限 URI）。',
+          '请先将文件保存到手机本地存储或「下载」目录后重新选择。',
+        );
+        return;
+      }
+      widget.ctrl.sendPaths(target, paths, bypassStun: _bypassStun);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('正在连接目标，准备发送 ${paths.length} 个文件...')),
+        );
+      }
+    } catch (e) {
+      widget.ctrl.onErrorNotice?.call(
+        '选择文件失败',
+        e.toString(),
+        '请尝试重新选择本地文件',
+      );
+    }
   }
 
   Future<void> _pickAndSendFolder(String target) async {
-    final dir = await FilePicker.platform.getDirectoryPath();
-    if (dir == null || dir.isEmpty) return;
-    widget.ctrl.sendPaths(target, [dir], bypassStun: _bypassStun);
+    try {
+      final dir = await FilePicker.platform.getDirectoryPath();
+      if (dir == null || dir.isEmpty) return;
+      if (Platform.isAndroid && !await Directory(dir).exists()) {
+        widget.ctrl.onErrorNotice?.call(
+          'Android 限制直接读取该文件夹',
+          '受 Android 分区存储（Scoped Storage）限制，系统未授予该目录的直接路径读取权限：$dir',
+          '建议改用「选择文件发送」（支持一次多选多个文件）进行传输。',
+        );
+        return;
+      }
+      widget.ctrl.sendPaths(target, [dir], bypassStun: _bypassStun);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('正在连接目标，准备发送文件夹...')),
+        );
+      }
+    } catch (e) {
+      widget.ctrl.onErrorNotice?.call(
+        '选择文件夹失败',
+        e.toString(),
+        Platform.isAndroid ? 'Android 系统限制目录直读时，可改用「选择文件发送」一次多选文件。' : null,
+      );
+    }
   }
 
   void _sendWithInput({required bool folder}) {
     final target = _targetController.text.trim();
+    widget.ctrl.manualTarget = target;
     if (target.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(widget.s.t('devices.manual_hint'))),
@@ -191,7 +241,32 @@ class _DevicesPageState extends State<DevicesPage> {
                   ),
               ],
             ),
-            if (rx != null) ...[
+            if (ctrl.generatingCode && rx == null) ...[
+              const SizedBox(height: 14),
+              const Divider(),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      ctrl.listeningPort != null
+                          ? '端口 ${ctrl.listeningPort} 已就绪，正在检测公网地址并生成异地连接码...'
+                          : '正在启动监听并生成异地连接码...',
+                      style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                    ),
+                  ),
+                ],
+              ),
+            ] else if (rx != null) ...[
               const SizedBox(height: 14),
               const Divider(),
               const SizedBox(height: 14),
@@ -331,6 +406,7 @@ class _DevicesPageState extends State<DevicesPage> {
               controller: _targetController,
               maxLines: 2,
               minLines: 1,
+              onChanged: (v) => widget.ctrl.manualTarget = v.trim(),
               style: SynAckTheme.mono(context, fontSize: 13),
               decoration: InputDecoration(
                 hintText: s.t('devices.manual_hint'),
@@ -340,7 +416,9 @@ class _DevicesPageState extends State<DevicesPage> {
                   onPressed: () async {
                     final data = await Clipboard.getData(Clipboard.kTextPlain);
                     if (data?.text != null) {
-                      _targetController.text = data!.text!.trim();
+                      final pasted = data!.text!.trim();
+                      _targetController.text = pasted;
+                      widget.ctrl.manualTarget = pasted;
                     }
                   },
                 ),
@@ -373,25 +451,55 @@ class _DevicesPageState extends State<DevicesPage> {
               ),
             ),
             const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: () => _sendWithInput(folder: false),
-                    icon: const Icon(Icons.upload_file_rounded, size: 18),
-                    label: Text(s.t('devices.send_file')),
+            if (widget.ctrl.sending)
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: null,
+                      icon: const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      label: Text(
+                        widget.ctrl.statusMessage.isNotEmpty
+                            ? widget.ctrl.statusMessage
+                            : '正在建立连接...',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => _sendWithInput(folder: true),
-                    icon: const Icon(Icons.folder_open_rounded, size: 18),
-                    label: Text(s.t('devices.send_folder')),
+                  const SizedBox(width: 10),
+                  OutlinedButton(
+                    onPressed: widget.ctrl.cancelTransfer,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: theme.colorScheme.error,
+                    ),
+                    child: Text(s.t('files.cancel')),
                   ),
-                ),
-              ],
-            ),
+                ],
+              )
+            else
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => _sendWithInput(folder: false),
+                      icon: const Icon(Icons.upload_file_rounded, size: 18),
+                      label: Text(s.t('devices.send_file')),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => _sendWithInput(folder: true),
+                      icon: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: Text(s.t('devices.send_folder')),
+                    ),
+                  ),
+                ],
+              ),
           ],
         ),
       ),

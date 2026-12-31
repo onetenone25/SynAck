@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/android_native.dart';
 import '../core/app_controller.dart';
 import '../l10n/strings.dart';
 import '../theme/synack_theme.dart';
@@ -13,8 +14,15 @@ class FilesPage extends StatelessWidget {
   final AppController ctrl;
   final S s;
 
-  Future<void> _openLocal(BuildContext context, String path, {bool revealFolder = false}) async {
-    if (path.isEmpty) return;
+  Future<void> _openLocal(
+    BuildContext context,
+    String path, {
+    String id = '',
+    String fileName = '',
+    String contentUri = '',
+    bool revealFolder = false,
+  }) async {
+    if (path.isEmpty && contentUri.isEmpty && !revealFolder) return;
     try {
       if (Platform.isWindows) {
         if (revealFolder) {
@@ -25,6 +33,29 @@ class FilesPage extends StatelessWidget {
       } else if (Platform.isLinux) {
         final target = revealFolder ? File(path).parent.path : path;
         await Process.start('xdg-open', [target]);
+      } else if (Platform.isAndroid) {
+        if (revealFolder) {
+          await AndroidNative.openDownloadsFolder();
+          return;
+        }
+        String uri = contentUri;
+        if (uri.isEmpty && path.isNotEmpty) {
+          // Auto-migrate legacy private-storage files from v0.2.0/v0.2.1 into public Download/SynAck.
+          final migrated = await ctrl.migrateHistoryFileToDownloads(id, path, fileName);
+          if (migrated != null && migrated.contentUri.isNotEmpty) {
+            uri = migrated.contentUri;
+          }
+        }
+        if (uri.isNotEmpty) {
+          await AndroidNative.openContentUri(uri, fileName.isNotEmpty ? fileName : path);
+        } else {
+          await AndroidNative.openDownloadsFolder();
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('已打开系统下载目录，请在 Download/SynAck 中查看')),
+            );
+          }
+        }
       } else {
         await Clipboard.setData(ClipboardData(text: path));
         if (context.mounted) {
@@ -194,6 +225,7 @@ class FilesPage extends StatelessWidget {
     final fileName = (rec['file_name'] ?? '未命名').toString();
     final peer = (rec['peer_name'] ?? '').toString();
     final localPath = (rec['local_path'] ?? '').toString();
+    final contentUri = (rec['content_uri'] ?? '').toString();
     final size = ((rec['size'] ?? 0) as num).toInt();
     final isOk = status == 'completed';
 
@@ -259,14 +291,24 @@ class FilesPage extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              if (localPath.isNotEmpty)
+              if (localPath.isNotEmpty || contentUri.isNotEmpty)
                 OutlinedButton(
-                  onPressed: () => _openLocal(context, localPath),
+                  onPressed: () => _openLocal(
+                    context,
+                    localPath,
+                    id: id,
+                    fileName: fileName,
+                    contentUri: contentUri,
+                  ),
                   child: Text(s.t('files.open')),
                 ),
-              if (localPath.isNotEmpty && !Platform.isAndroid)
+              if (localPath.isNotEmpty || Platform.isAndroid)
                 OutlinedButton(
-                  onPressed: () => _openLocal(context, localPath, revealFolder: true),
+                  onPressed: () => _openLocal(
+                    context,
+                    localPath,
+                    revealFolder: true,
+                  ),
                   child: Text(s.t('files.locate')),
                 ),
               if (localPath.isNotEmpty)

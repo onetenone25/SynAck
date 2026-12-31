@@ -535,3 +535,41 @@ func TestDialLadderIPv6Loopback(t *testing.T) {
 		t.Fatalf("chosen tier = %v, want TierIPv6Direct", res.Tier)
 	}
 }
+
+func TestDialLadderSameTierParallelRace(t *testing.T) {
+	// Put a dead/blackhole-style address (or non-routable TEST-NET) first and a live
+	// listener second inside TierIPv6Direct, plus a live TierLANDirect listener.
+	// Parallel racing within Tier 1 must connect to the live Tier 1 candidate quickly
+	// without waiting for the slow first candidate's full timeout, and NEVER touch Tier 2.
+	liveT1, t1Accepted := startMockTCP(t)
+	liveT2, t2Accepted := startMockTCP(t)
+
+	// 192.0.2.1 (RFC 5737 TEST-NET-1) drops SYNs on most stacks (or refuses fast);
+	// either way a 2s timeout ensures serial dialing on blackhole would take ~2s
+	// whereas parallel racing wins in milliseconds.
+	start := time.Now()
+	res, err := DialWithLadder(context.Background(), DialRequest{
+		Candidates: []Candidate{
+			{Tier: TierIPv6Direct, Addr: "192.0.2.1:65432"},
+			{Tier: TierIPv6Direct, Addr: liveT1},
+			{Tier: TierLANDirect, Addr: liveT2},
+		},
+		BypassSTUN: true,
+		Timeout:    2 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DialWithLadder failed: %v", err)
+	}
+	defer res.Conn.Close()
+	if res.Tier != TierIPv6Direct || res.Addr != liveT1 {
+		t.Fatalf("got tier=%v addr=%s, want TierIPv6Direct / %s", res.Tier, res.Addr, liveT1)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("same-tier parallel race took too long: %v (expected < 1.2s)", elapsed)
+	}
+	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(t1Accepted) == 1 })
+	if atomic.LoadInt32(t2Accepted) != 0 {
+		t.Fatalf("lower tier must not be dialed when Tier 1 succeeded, got %d", atomic.LoadInt32(t2Accepted))
+	}
+}
