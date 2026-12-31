@@ -2,6 +2,7 @@
 /synack
 /synack.exe
 /bin/
+/build/
 /dist/
 *.exe
 *.dll
@@ -18,6 +19,7 @@
 # Local planning & progress notes (kept locally only)
 /企划.md
 /进度.md
+/UI进度.md
 
 # IDE / OS
 .DS_Store

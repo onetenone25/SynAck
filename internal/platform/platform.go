@@ -48,15 +48,21 @@ func ResolveDataPaths(overrideDir string) (DataPaths, error) {
 		exeDir := filepath.Dir(exe)
 		portableData := filepath.Join(exeDir, "data")
 		portableFlag := filepath.Join(exeDir, "portable.flag")
-		if statExists(portableData) || statExists(portableFlag) {
-			logs := filepath.Join(portableData, "logs")
-			if err := os.MkdirAll(portableData, 0o700); err != nil {
+		isFlutterBundle := statExists(filepath.Join(portableData, "flutter_assets"))
+		if statExists(portableFlag) || (statExists(portableData) && !isFlutterBundle) {
+			dataRoot := portableData
+			if isFlutterBundle {
+				// Keep portable user data separate from Flutter's read-only data/flutter_assets bundle.
+				dataRoot = filepath.Join(exeDir, "synack_data")
+			}
+			logs := filepath.Join(dataRoot, "logs")
+			if err := os.MkdirAll(dataRoot, 0o700); err != nil {
 				return DataPaths{}, err
 			}
 			if err := os.MkdirAll(logs, 0o700); err != nil {
 				return DataPaths{}, err
 			}
-			return DataPaths{ConfigDir: portableData, LogDir: logs, Portable: true}, nil
+			return DataPaths{ConfigDir: dataRoot, LogDir: logs, Portable: true}, nil
 		}
 	}
 

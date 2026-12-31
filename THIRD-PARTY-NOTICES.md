@@ -8,5 +8,10 @@ All third-party dependencies listed below use GPL-3.0-compatible permissive lice
 | Go Standard Library | BSD-3-Clause | Networking, TLS 1.3, Ed25519/X25519, HTTP, ZIP |
 | `lukechampine.com/blake3` | MIT | High-speed BLAKE3 chunk and whole-file hashing |
 | `golang.org/x/sys` | BSD-3-Clause | Windows DPAPI secure key storage & OS primitives |
-| `fyne.io/fyne/v2` | BSD-3-Clause | Cross-platform native GUI (Windows / Linux / Android) |
+| Flutter SDK & Dart SDK | BSD-3-Clause | Cross-platform desktop & mobile UI shell (v0.2.0+) |
+| `ffi` (Dart) | BSD-3-Clause | C-ABI FFI bindings between Flutter UI and Go core |
+| `file_picker` (Flutter) | MIT | Native OS file and folder selection dialogs |
+| `path_provider` (Flutter) | BSD-3-Clause | Platform-specific application data paths |
+| `qr_flutter` (Flutter) | BSD-3-Clause | Local QR code rendering for Remote Connect Codes |
+| `fyne.io/fyne/v2` | BSD-3-Clause | Legacy / Linux GUI toolkit (`cmd/synack-gui`) |
 | `github.com/skip2/go-qrcode` | MIT | Pure-Go QR code PNG generation for Connect Codes |

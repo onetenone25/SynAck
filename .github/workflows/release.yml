@@ -7,22 +7,26 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.1)'
+        description: 'Release version (e.g. 0.2.0)'
         required: true
-        default: '0.1.1'
+        default: '0.2.0'
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Windows (Installer + Portable + CLI 32/64)
+    name: Windows (Flutter Installer + Portable + CLI 32/64)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
 
       - name: Determine version
         id: ver
@@ -32,38 +36,43 @@ jobs:
           if (-not $v) { $v = "${{ github.ref_name }}".TrimStart('v') }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Build Windows artifacts
+      - name: Build Windows CLI, Go core DLL, and Flutter GUI
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $v = "${{ steps.ver.outputs.version }}"
-          mkdir -Force dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, build\core\windows | Out-Null
 
+          # 1. Standalone CLI binaries (32-bit & 64-bit)
           $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
           go build -trimpath -ldflags "-s -w" -o "dist\synack-cli-$v-windows-amd64.exe" ./cmd/synack
 
           $env:GOOS = "windows"; $env:GOARCH = "386"; $env:CGO_ENABLED = "0"
           go build -trimpath -ldflags "-s -w" -o "dist\synack-cli-$v-windows-386.exe" ./cmd/synack
 
+          # 2. Go core shared library for Flutter FFI
           $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "1"
-          go build -trimpath -tags no_emoji -ldflags "-s -w -H=windowsgui" -o "dist\synack-$v-windows-amd64.exe" ./cmd/synack-gui
+          go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "build\core\windows\synack_core.dll" ./cmd/synack-core
 
-          # Portable zip (strictly clean release files only, never user data/)
+          # 3. Flutter Windows Release UI (bundles synack_core.dll via CMakeLists.txt)
+          Push-Location flutter_app
+          flutter pub get
+          flutter build windows --release
+          Pop-Location
+
+          $relDir = "flutter_app\build\windows\x64\runner\Release"
+
+          # 4. Portable zip (strictly clean release files only, never user data/)
           $portDir = "dist\synack-$v-windows-amd64-portable"
-          mkdir -Force $portDir | Out-Null
-          Copy-Item "dist\synack-$v-windows-amd64.exe" "$portDir\synack.exe"
+          if (Test-Path $portDir) { Remove-Item -Recurse -Force $portDir }
+          New-Item -ItemType Directory -Force -Path $portDir | Out-Null
+          Copy-Item -Path "$relDir\*" -Destination $portDir -Recurse -Force
           New-Item -ItemType File -Force -Path "$portDir\portable.flag" | Out-Null
-          Copy-Item LICENSE, README.md, THIRD-PARTY-NOTICES.md $portDir
-          $cleanFiles = @(
-            "$portDir\synack.exe",
-            "$portDir\portable.flag",
-            "$portDir\LICENSE",
-            "$portDir\README.md",
-            "$portDir\THIRD-PARTY-NOTICES.md"
-          )
-          Compress-Archive -Path $cleanFiles -DestinationPath "dist\synack-$v-windows-amd64-portable.zip" -Force
+          Copy-Item LICENSE, README.md, THIRD-PARTY-NOTICES.md $portDir -Force
+          Compress-Archive -Path "$portDir\*" -DestinationPath "dist\synack-$v-windows-amd64-portable.zip" -Force
 
-          # Inno Setup Installer (preinstalled on windows-latest)
-          iscc "/DAppVersion=$v" "/DArch=amd64" "/DBinaryPath=..\dist\synack-$v-windows-amd64.exe" scripts\synack-installer.iss
+          # 5. Inno Setup Installer (preinstalled on windows-latest)
+          iscc "/DAppVersion=$v" "/DArch=amd64" "/DAppDir=..\$relDir" scripts\synack-installer.iss
 
       - uses: actions/upload-artifact@v4
         with:
@@ -113,7 +122,7 @@ jobs:
             dist/*.AppImage
 
   build-android:
-    name: Android APK (arm + arm64)
+    name: Android Flutter APK (arm + arm64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -124,6 +133,10 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
 
       - name: Determine version
         id: ver
@@ -132,30 +145,42 @@ jobs:
           if [ -z "$v" ]; then v="${GITHUB_REF_NAME#v}"; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Install fyne CLI & build universal Android APK
+      - name: Build Go core .so and Flutter universal Android APK
         run: |
-          go install fyne.io/tools/cmd/fyne@latest
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
-          mkdir -p dist
-          fyne package -os android/arm,android/arm64 \
-            -app-id org.synack.transfer \
-            -name SynAck \
-            -app-version "${{ steps.ver.outputs.version }}" \
-            -tags no_emoji \
-            -release \
-            -icon "$(pwd)/assets/icon.png" \
-            -src ./cmd/synack-gui
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$SDK_ROOT"/ndk/* | sort -V | tail -n 1)}"
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          mkdir -p flutter_app/android/app/src/main/jniLibs/arm64-v8a \
+                   flutter_app/android/app/src/main/jniLibs/armeabi-v7a \
+                   dist
+
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$NDK_BIN/aarch64-linux-android23-clang" \
+            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
+            -o flutter_app/android/app/src/main/jniLibs/arm64-v8a/libsynack_core.so ./cmd/synack-core
+
+          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 CC="$NDK_BIN/armv7a-linux-androideabi23-clang" \
+            go build -buildmode=c-shared -trimpath -ldflags "-s -w" \
+            -o flutter_app/android/app/src/main/jniLibs/armeabi-v7a/libsynack_core.so ./cmd/synack-core
+
+          cd flutter_app
+          flutter pub get
+          flutter build apk --release --target-platform android-arm,android-arm64 --split-debug-info=../build/symbols/android
+          cd ..
+
           keytool -genkeypair -keystore /tmp/synack.jks -storepass synack010 -keypass synack010 \
             -alias synack -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=SynAck, OU=OpenSource, O=SynAck, L=Local, ST=Local, C=CN"
-          RAW_APK="cmd/synack-gui/SynAck.apk"
-          if [ ! -f "$RAW_APK" ]; then RAW_APK="SynAck.apk"; fi
-          BT_DIR="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -n 1)"
+
+          RAW_APK="flutter_app/build/app/outputs/flutter-apk/app-release.apk"
+          BT_DIR="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)"
           "$BT_DIR/zipalign" -f -p 4 "$RAW_APK" /tmp/synack-aligned.apk
           "$BT_DIR/apksigner" sign --ks /tmp/synack.jks --ks-key-alias synack \
             --ks-pass pass:synack010 --key-pass pass:synack010 \
             --out "dist/synack-${{ steps.ver.outputs.version }}-android-universal.apk" \
             /tmp/synack-aligned.apk
+          "$BT_DIR/apksigner" verify --verbose "dist/synack-${{ steps.ver.outputs.version }}-android-universal.apk"
 
       - uses: actions/upload-artifact@v4
         with:

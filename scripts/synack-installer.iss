@@ -9,7 +9,7 @@
 ;   iscc /DAppVersion=0.1.0 /DArch=amd64 /DBinaryPath=..\dist\synack-0.1.0-windows-amd64.exe scripts\synack-installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef Arch
   #define Arch "amd64"
@@ -49,7 +49,11 @@ Name: "desktopicon"; Description: "创建桌面快捷方式 / Create a desktop s
 Name: "firewall"; Description: "添加 Windows 防火墙入站规则（允许局域网与 IPv6 直连）/ Add Windows Firewall inbound rule"; GroupDescription: "网络配置 / Network:"; Flags: checkedonce
 
 [Files]
+#ifdef AppDir
+Source: "{#AppDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#else
 Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "synack.exe"; Flags: ignoreversion
+#endif
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion

@@ -1,0 +1,471 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'synack_ffi.dart';
+
+class DeviceInfo {
+  const DeviceInfo({
+    required this.appVersion,
+    required this.deviceId,
+    required this.deviceName,
+    required this.fingerprint,
+    required this.state,
+    required this.ipv6Ready,
+    required this.ipv6Summary,
+    required this.saveDir,
+    required this.portable,
+  });
+
+  final String appVersion;
+  final String deviceId;
+  final String deviceName;
+  final String fingerprint;
+  final String state;
+  final bool ipv6Ready;
+  final String ipv6Summary;
+  final String saveDir;
+  final bool portable;
+
+  factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
+        appVersion: (m['app_version'] ?? '0.2.0').toString(),
+        deviceId: (m['device_id'] ?? '').toString(),
+        deviceName: (m['device_name'] ?? 'SynAck').toString(),
+        fingerprint: (m['fingerprint'] ?? '').toString(),
+        state: (m['state'] ?? 'idle').toString(),
+        ipv6Ready: m['ipv6_ready'] == true,
+        ipv6Summary: (m['ipv6_summary'] ?? '').toString(),
+        saveDir: (m['save_dir'] ?? '').toString(),
+        portable: m['portable'] == true,
+      );
+}
+
+class ReceiveSessionInfo {
+  const ReceiveSessionInfo({
+    required this.tcpPort,
+    required this.discoverable,
+    required this.remote,
+    this.base32Code = '',
+    this.shortCode12 = '',
+    this.candidateCount = 0,
+    this.ipv6Count = 0,
+    this.nat = '',
+    this.codeError = '',
+  });
+
+  final int tcpPort;
+  final bool discoverable;
+  final bool remote;
+  final String base32Code;
+  final String shortCode12;
+  final int candidateCount;
+  final int ipv6Count;
+  final String nat;
+  final String codeError;
+}
+
+class ActiveProgress {
+  const ActiveProgress({
+    required this.fileName,
+    required this.state,
+    required this.percent,
+    required this.speedMbps,
+    required this.bytesTransferred,
+    required this.totalBytes,
+    required this.activeConns,
+  });
+
+  final String fileName;
+  final String state;
+  final double percent;
+  final double speedMbps;
+  final int bytesTransferred;
+  final int totalBytes;
+  final int activeConns;
+}
+
+class VerifyPrompt {
+  const VerifyPrompt({
+    required this.requestId,
+    required this.peerName,
+    required this.peerFingerprint,
+    required this.remoteAddr,
+    required this.verificationCode,
+    required this.isLan,
+    required this.keyChanged,
+  });
+
+  final String requestId;
+  final String peerName;
+  final String peerFingerprint;
+  final String remoteAddr;
+  final String verificationCode;
+  final bool isLan;
+  final bool keyChanged;
+}
+
+class OfferPrompt {
+  const OfferPrompt({
+    required this.requestId,
+    required this.peerName,
+    required this.fileCount,
+    required this.firstFile,
+    required this.totalSize,
+  });
+
+  final String requestId;
+  final String peerName;
+  final int fileCount;
+  final String firstFile;
+  final int totalSize;
+}
+
+class AppController extends ChangeNotifier {
+  SynAckFFI? _ffi;
+  StreamSubscription<Map<String, dynamic>>? _sub;
+
+  bool initialized = false;
+  String? initError;
+
+  DeviceInfo? info;
+  Map<String, dynamic> config = {};
+  List<Map<String, dynamic>> nearbyPeers = [];
+  List<Map<String, dynamic>> trustedDevices = [];
+  List<Map<String, dynamic>> history = [];
+
+  bool scanning = false;
+  bool discoverable = false;
+  bool receivingRemote = false;
+  ReceiveSessionInfo? receiveInfo;
+  ActiveProgress? activeProgress;
+  bool isPaused = false;
+  String statusMessage = '';
+
+  // UI callbacks registered by the root shell to show modals/snackbars.
+  void Function(VerifyPrompt prompt)? onVerifyPrompt;
+  void Function(OfferPrompt prompt)? onOfferPrompt;
+  void Function(String title, String message, String? suggestion)? onErrorNotice;
+  void Function(String message)? onInfoNotice;
+
+  String get language => (config['language'] ?? 'zh').toString();
+
+  Future<void> initialize() async {
+    try {
+      String dataDir = '';
+      if (Platform.isAndroid) {
+        final dir = await getApplicationSupportDirectory();
+        dataDir = '${dir.path}/synack';
+      }
+      _ffi = SynAckFFI.open();
+      final res = _ffi!.init(dataDir);
+      if (res['ok'] != true) {
+        initError = (res['error'] ?? 'Failed to initialize SynAck core').toString();
+        notifyListeners();
+        return;
+      }
+      await _ffi!.startEventLoop();
+      _sub = _ffi!.events.listen(_handleEvent);
+      refreshAll();
+      initialized = true;
+      notifyListeners();
+    } catch (e) {
+      initError = e.toString();
+      notifyListeners();
+    }
+  }
+
+  void refreshAll() {
+    if (_ffi == null) return;
+    final infoRes = _ffi!.call('get_info');
+    if (infoRes['ok'] == true && infoRes['data'] is Map<String, dynamic>) {
+      final d = infoRes['data'] as Map<String, dynamic>;
+      info = DeviceInfo.fromJson(d);
+      if (d['config'] is Map<String, dynamic>) {
+        config = Map<String, dynamic>.from(d['config'] as Map);
+      }
+    }
+    final trustRes = _ffi!.call('list_trusted');
+    if (trustRes['ok'] == true && trustRes['data'] is List) {
+      trustedDevices = (trustRes['data'] as List).cast<Map<String, dynamic>>();
+    }
+    final histRes = _ffi!.call('list_history');
+    if (histRes['ok'] == true && histRes['data'] is List) {
+      history = (histRes['data'] as List).cast<Map<String, dynamic>>();
+    }
+    notifyListeners();
+  }
+
+  void _handleEvent(Map<String, dynamic> pkt) {
+    final type = (pkt['type'] ?? '').toString();
+    final data = pkt['data'] is Map<String, dynamic>
+        ? pkt['data'] as Map<String, dynamic>
+        : <String, dynamic>{};
+
+    switch (type) {
+      case 'state_changed':
+        final st = (data['state'] ?? 'idle').toString();
+        statusMessage = (data['message'] ?? '').toString();
+        if (info != null) {
+          info = DeviceInfo(
+            appVersion: info!.appVersion,
+            deviceId: info!.deviceId,
+            deviceName: info!.deviceName,
+            fingerprint: info!.fingerprint,
+            state: st,
+            ipv6Ready: info!.ipv6Ready,
+            ipv6Summary: info!.ipv6Summary,
+            saveDir: info!.saveDir,
+            portable: info!.portable,
+          );
+        }
+        if (st == 'completed' || st == 'failed' || st == 'idle' || st == 'cancelled') {
+          if (st != 'transferring') {
+            isPaused = false;
+          }
+          refreshAll();
+        } else {
+          notifyListeners();
+        }
+        break;
+
+      case 'progress':
+        activeProgress = ActiveProgress(
+          fileName: (data['file_name'] ?? '').toString(),
+          state: (data['state'] ?? 'transferring').toString(),
+          percent: ((data['percent'] ?? 0) as num).toDouble(),
+          speedMbps: ((data['speed_mbps'] ?? 0) as num).toDouble(),
+          bytesTransferred: ((data['bytes_transferred'] ?? 0) as num).toInt(),
+          totalBytes: ((data['total_bytes'] ?? 0) as num).toInt(),
+          activeConns: ((data['active_conns'] ?? 1) as num).toInt(),
+        );
+        notifyListeners();
+        break;
+
+      case 'peer_list':
+        if (data['peers'] is List) {
+          nearbyPeers = (data['peers'] as List).cast<Map<String, dynamic>>();
+        }
+        if (data['done'] == true) {
+          scanning = false;
+        }
+        notifyListeners();
+        break;
+
+      case 'receive_ready':
+        receiveInfo = ReceiveSessionInfo(
+          tcpPort: ((data['tcp_port'] ?? 0) as num).toInt(),
+          discoverable: data['discoverable'] == true,
+          remote: data['remote'] == true,
+          base32Code: (data['base32_code'] ?? '').toString(),
+          shortCode12: (data['short_code_12'] ?? '').toString(),
+          candidateCount: ((data['candidate_count'] ?? 0) as num).toInt(),
+          ipv6Count: ((data['ipv6_count'] ?? 0) as num).toInt(),
+          nat: (data['nat'] ?? '').toString(),
+          codeError: (data['code_error'] ?? '').toString(),
+        );
+        notifyListeners();
+        break;
+
+      case 'verify_request':
+        onVerifyPrompt?.call(VerifyPrompt(
+          requestId: (data['request_id'] ?? '').toString(),
+          peerName: (data['peer_name'] ?? '').toString(),
+          peerFingerprint: (data['peer_fingerprint'] ?? '').toString(),
+          remoteAddr: (data['remote_addr'] ?? '').toString(),
+          verificationCode: (data['verification_code'] ?? '').toString(),
+          isLan: data['is_lan'] == true,
+          keyChanged: data['key_changed'] == true,
+        ));
+        break;
+
+      case 'offer_request':
+        onOfferPrompt?.call(OfferPrompt(
+          requestId: (data['request_id'] ?? '').toString(),
+          peerName: (data['peer_name'] ?? '').toString(),
+          fileCount: ((data['file_count'] ?? 1) as num).toInt(),
+          firstFile: (data['first_file'] ?? '').toString(),
+          totalSize: ((data['total_size'] ?? 0) as num).toInt(),
+        ));
+        break;
+
+      case 'send_done':
+        if (data['ok'] == true) {
+          onInfoNotice?.call((data['message'] ?? '传输完成').toString());
+        } else if (data['error'] is Map<String, dynamic>) {
+          final err = data['error'] as Map<String, dynamic>;
+          final code = (err['code'] ?? '').toString();
+          onErrorNotice?.call(
+            code.isEmpty ? '发送失败' : '发送失败 ($code)',
+            (err['message'] ?? '未知错误').toString(),
+            err['suggestion']?.toString(),
+          );
+        }
+        refreshAll();
+        break;
+
+      case 'error':
+        final code = (data['code'] ?? '').toString();
+        onErrorNotice?.call(
+          code.isEmpty ? '操作失败' : '操作失败 ($code)',
+          (data['message'] ?? '未知错误').toString(),
+          data['suggestion']?.toString(),
+        );
+        break;
+    }
+  }
+
+  void setDiscoverable(bool on) {
+    if (_ffi == null) return;
+    discoverable = on;
+    receivingRemote = false;
+    if (!on) {
+      _ffi!.call('stop_receive');
+      receiveInfo = null;
+      notifyListeners();
+      return;
+    }
+    _ffi!.call('start_receive', {'discoverable': true, 'remote': false});
+    notifyListeners();
+  }
+
+  void startRemoteReceive() {
+    if (_ffi == null) return;
+    discoverable = false;
+    receivingRemote = true;
+    receiveInfo = null;
+    _ffi!.call('start_receive', {'discoverable': false, 'remote': true});
+    notifyListeners();
+  }
+
+  void stopReceive() {
+    if (_ffi == null) return;
+    discoverable = false;
+    receivingRemote = false;
+    receiveInfo = null;
+    _ffi!.call('stop_receive');
+    notifyListeners();
+  }
+
+  void scanLAN() {
+    if (_ffi == null || scanning) return;
+    scanning = true;
+    notifyListeners();
+    _ffi!.call('scan_lan', {'duration_ms': 3000});
+  }
+
+  void sendPaths(String target, List<String> paths, {bool bypassStun = false}) {
+    if (_ffi == null) return;
+    final res = _ffi!.call('send_paths', {
+      'target': target,
+      'paths': paths,
+      'bypass_stun': bypassStun,
+    });
+    if (res['ok'] != true) {
+      onErrorNotice?.call('发送失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
+  }
+
+  void togglePause() {
+    if (_ffi == null) return;
+    final cmd = isPaused ? 'resume_transfer' : 'pause_transfer';
+    final res = _ffi!.call(cmd);
+    if (res['ok'] == true && res['data'] is Map) {
+      isPaused = (res['data'] as Map)['paused'] == true;
+      notifyListeners();
+    }
+  }
+
+  void cancelTransfer() {
+    _ffi?.call('cancel_transfer');
+  }
+
+  void respondVerify(String requestId, bool accepted) {
+    _ffi?.call('respond_verify', {'request_id': requestId, 'accepted': accepted});
+  }
+
+  void respondOffer(String requestId, bool accepted) {
+    _ffi?.call('respond_offer', {'request_id': requestId, 'accepted': accepted});
+  }
+
+  void renameTrusted(String deviceId, String newName) {
+    final res = _ffi?.call('rename_trusted', {'device_id': deviceId, 'name': newName});
+    if (res != null && res['ok'] == true) {
+      refreshAll();
+    }
+  }
+
+  void removeTrusted(String deviceId) {
+    final res = _ffi?.call('remove_trusted', {'device_id': deviceId});
+    if (res != null && res['ok'] == true) {
+      refreshAll();
+    }
+  }
+
+  void removeHistory(String id) {
+    final res = _ffi?.call('remove_history', {'id': id});
+    if (res != null && res['ok'] == true) {
+      refreshAll();
+    }
+  }
+
+  void clearHistory() {
+    final res = _ffi?.call('clear_history');
+    if (res != null && res['ok'] == true) {
+      refreshAll();
+    }
+  }
+
+  bool saveConfig(Map<String, dynamic> updated) {
+    final res = _ffi?.call('save_config', updated);
+    if (res != null && res['ok'] == true) {
+      refreshAll();
+      return true;
+    }
+    if (res != null) {
+      onErrorNotice?.call('保存失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
+    return false;
+  }
+
+  String? exportDiagnostics() {
+    final res = _ffi?.call('export_diagnostics');
+    if (res != null && res['ok'] == true && res['data'] is Map) {
+      return (res['data'] as Map)['path']?.toString();
+    }
+    return null;
+  }
+
+  void markRepro() {
+    _ffi?.call('mark_repro', {'note': 'Flutter UI user repro marker'});
+  }
+
+  Map<String, dynamic>? checkUpdate() {
+    final res = _ffi?.call('check_update');
+    if (res != null && res['ok'] == true && res['data'] is Map<String, dynamic>) {
+      return res['data'] as Map<String, dynamic>;
+    }
+    if (res != null) {
+      onErrorNotice?.call('检查更新失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
+    return null;
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _ffi?.dispose();
+    super.dispose();
+  }
+}
+
+String formatBytes(int bytes) {
+  const kb = 1024;
+  const mb = 1024 * kb;
+  const gb = 1024 * mb;
+  if (bytes >= gb) return '${(bytes / gb).toStringAsFixed(2)} GB';
+  if (bytes >= mb) return '${(bytes / mb).toStringAsFixed(2)} MB';
+  if (bytes >= kb) return '${(bytes / kb).toStringAsFixed(1)} KB';
+  return '$bytes B';
+}

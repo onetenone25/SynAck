@@ -1,0 +1,408 @@
+import 'package:flutter/material.dart';
+
+import 'core/app_controller.dart';
+import 'l10n/strings.dart';
+import 'pages/devices_page.dart';
+import 'pages/files_page.dart';
+import 'pages/settings_page.dart';
+import 'theme/synack_theme.dart';
+import 'widgets/security_dialogs.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const SynAckApp());
+}
+
+class SynAckApp extends StatefulWidget {
+  const SynAckApp({super.key});
+
+  @override
+  State<SynAckApp> createState() => _SynAckAppState();
+}
+
+class _SynAckAppState extends State<SynAckApp> {
+  final AppController _ctrl = AppController();
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.initialize();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, _) {
+        final s = S(_ctrl.language);
+        return MaterialApp(
+          title: s.t('app.title'),
+          debugShowCheckedModeBanner: false,
+          theme: SynAckTheme.light(),
+          darkTheme: SynAckTheme.dark(),
+          themeMode: ThemeMode.system,
+          home: _SynAckShell(ctrl: _ctrl, s: s),
+        );
+      },
+    );
+  }
+}
+
+class _SynAckShell extends StatefulWidget {
+  const _SynAckShell({required this.ctrl, required this.s});
+
+  final AppController ctrl;
+  final S s;
+
+  @override
+  State<_SynAckShell> createState() => _SynAckShellState();
+}
+
+class _SynAckShellState extends State<_SynAckShell> {
+  int _tabIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.ctrl.onVerifyPrompt = (prompt) async {
+      if (!mounted) return;
+      final accepted = await showVerifyDialog(context, prompt, widget.s);
+      widget.ctrl.respondVerify(prompt.requestId, accepted);
+    };
+    widget.ctrl.onOfferPrompt = (prompt) async {
+      if (!mounted) return;
+      final accepted = await showOfferDialog(context, prompt, widget.s);
+      widget.ctrl.respondOffer(prompt.requestId, accepted);
+    };
+    widget.ctrl.onErrorNotice = (title, message, suggestion) {
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(title),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(message),
+                if (suggestion != null && suggestion.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text('建议：$suggestion', style: Theme.of(ctx).textTheme.bodySmall),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('确定')),
+          ],
+        ),
+      );
+    };
+    widget.ctrl.onInfoNotice = (message) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.ctrl;
+    final s = widget.s;
+
+    if (ctrl.initError != null) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text('初始化 SynAck 核心失败：\n${ctrl.initError}'),
+          ),
+        ),
+      );
+    }
+
+    if (!ctrl.initialized) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    final isDesktop = MediaQuery.sizeOf(context).width >= 760;
+    final page = switch (_tabIndex) {
+      0 => DevicesPage(ctrl: ctrl, s: s),
+      1 => FilesPage(ctrl: ctrl, s: s),
+      _ => SettingsPage(ctrl: ctrl, s: s),
+    };
+
+    if (isDesktop) {
+      return Scaffold(
+        body: Row(
+          children: [
+            _buildDesktopSidebar(context, ctrl, s),
+            VerticalDivider(width: 1, thickness: 1, color: context.palette.outlineVariant),
+            Expanded(
+              child: Column(
+                children: [
+                  _buildDesktopTopBar(context, ctrl, s),
+                  Divider(height: 1, thickness: 1, color: context.palette.outlineVariant),
+                  Expanded(child: page),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: _buildMobileAppBar(context, ctrl, s),
+      body: page,
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: context.palette.outlineVariant)),
+        ),
+        child: NavigationBar(
+          selectedIndex: _tabIndex,
+          onDestinationSelected: (i) {
+            setState(() => _tabIndex = i);
+            if (i == 0 || i == 1) ctrl.refreshAll();
+          },
+          destinations: [
+            NavigationDestination(
+              icon: const Icon(Icons.devices_outlined),
+              selectedIcon: const Icon(Icons.devices_rounded),
+              label: s.t('tab.devices'),
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.swap_horiz_rounded),
+              selectedIcon: const Icon(Icons.swap_horiz_rounded),
+              label: s.t('tab.files'),
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.settings_outlined),
+              selectedIcon: const Icon(Icons.settings_rounded),
+              label: s.t('tab.settings'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDesktopSidebar(BuildContext context, AppController ctrl, S s) {
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return Container(
+      width: 196,
+      color: pal.surfaceLowest,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            child: Row(
+              children: [
+                Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: SynAckColors.brandBlue,
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: const Icon(Icons.swap_horiz_rounded, color: Colors.white, size: 18),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    s.t('app.title'),
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          _navItem(context, 0, Icons.devices_outlined, s.t('tab.devices')),
+          const SizedBox(height: 4),
+          _navItem(context, 1, Icons.swap_horiz_rounded, s.t('tab.files')),
+          const SizedBox(height: 4),
+          _navItem(context, 2, Icons.settings_outlined, s.t('tab.settings')),
+          const Spacer(),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: pal.surfaceLow,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: pal.outlineVariant),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: ctrl.info?.state == 'idle' ? pal.success : theme.colorScheme.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    ctrl.statusMessage.isEmpty ? s.t('status.idle') : ctrl.statusMessage,
+                    style: theme.textTheme.labelSmall?.copyWith(color: pal.onSurfaceVariant),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _navItem(BuildContext context, int index, IconData icon, String label) {
+    final active = _tabIndex == index;
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () {
+        setState(() => _tabIndex = index);
+        if (index == 0 || index == 1) widget.ctrl.refreshAll();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        decoration: BoxDecoration(
+          color: active ? theme.colorScheme.primaryContainer.withValues(alpha: 0.65) : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: active ? theme.colorScheme.primary : pal.onSurfaceVariant,
+            ),
+            const SizedBox(width: 10),
+            Text(
+              label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                color: active ? theme.colorScheme.primary : theme.colorScheme.onSurface,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDesktopTopBar(BuildContext context, AppController ctrl, S s) {
+    final info = ctrl.info;
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return Container(
+      height: 50,
+      color: pal.surfaceLowest,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      child: Row(
+        children: [
+          Text(
+            info?.deviceName ?? 'SynAck',
+            style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(width: 12),
+          Text(
+            '指纹 ${info?.fingerprint ?? ""}',
+            style: SynAckTheme.mono(context, fontSize: 12, color: pal.onSurfaceVariant),
+          ),
+          const Spacer(),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: (info?.ipv6Ready == true) ? pal.successContainer : pal.surfaceLow,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: (info?.ipv6Ready == true)
+                    ? pal.success.withValues(alpha: 0.3)
+                    : pal.outlineVariant,
+              ),
+            ),
+            child: Text(
+              (info?.ipv6Ready == true) ? s.t('status.ipv6_ready') : s.t('status.ipv6_none'),
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: (info?.ipv6Ready == true) ? pal.success : pal.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  PreferredSizeWidget _buildMobileAppBar(BuildContext context, AppController ctrl, S s) {
+    final info = ctrl.info;
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return AppBar(
+      backgroundColor: pal.surfaceLowest,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      bottom: PreferredSize(
+        preferredSize: const Size.fromHeight(1),
+        child: Divider(height: 1, thickness: 1, color: pal.outlineVariant),
+      ),
+      title: Row(
+        children: [
+          Container(
+            width: 24,
+            height: 24,
+            decoration: BoxDecoration(
+              color: SynAckColors.brandBlue,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Icon(Icons.swap_horiz_rounded, color: Colors.white, size: 15),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              info?.deviceName ?? s.t('app.title'),
+              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: (info?.ipv6Ready == true) ? pal.successContainer : pal.surfaceLow,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              (info?.ipv6Ready == true) ? 'IPv6 就绪' : '局域网',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: (info?.ipv6Ready == true) ? pal.success : pal.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

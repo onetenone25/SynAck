@@ -1,0 +1,326 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../core/app_controller.dart';
+import '../l10n/strings.dart';
+import '../theme/synack_theme.dart';
+
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key, required this.ctrl, required this.s});
+
+  final AppController ctrl;
+  final S s;
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  late TextEditingController _nameCtrl;
+  late TextEditingController _saveDirCtrl;
+  int _concurrency = 4;
+  String _conflictPolicy = 'rename';
+  String _language = 'zh';
+  bool _encryptFilename = true;
+  bool _browserReceive = true;
+  bool _sanitizeLogs = false;
+  bool _autoUpdate = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromConfig();
+  }
+
+  void _syncFromConfig() {
+    final cfg = widget.ctrl.config;
+    _nameCtrl = TextEditingController(text: (cfg['device_name'] ?? '').toString());
+    _saveDirCtrl = TextEditingController(
+      text: Platform.isAndroid
+          ? '/storage/emulated/0/Download/SynAck'
+          : (cfg['save_dir'] ?? '').toString(),
+    );
+    _concurrency = ((cfg['concurrency'] ?? 4) as num).toInt().clamp(2, 8);
+    _conflictPolicy = (cfg['conflict_policy'] ?? 'rename').toString();
+    _language = (cfg['language'] ?? 'zh').toString();
+    _encryptFilename = cfg['encrypt_filename'] != false;
+    _browserReceive = cfg['browser_receive'] != false;
+    _sanitizeLogs = cfg['sanitize_logs'] == true;
+    _autoUpdate = cfg['auto_check_update'] == true;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _saveDirCtrl.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final updated = Map<String, dynamic>.from(widget.ctrl.config);
+    if (_nameCtrl.text.trim().isNotEmpty) {
+      updated['device_name'] = _nameCtrl.text.trim();
+    }
+    if (!Platform.isAndroid && _saveDirCtrl.text.trim().isNotEmpty) {
+      updated['save_dir'] = _saveDirCtrl.text.trim();
+    }
+    updated['concurrency'] = _concurrency;
+    updated['conflict_policy'] = _conflictPolicy;
+    updated['language'] = _language;
+    updated['encrypt_filename'] = _encryptFilename;
+    updated['browser_receive'] = _browserReceive;
+    updated['sanitize_logs'] = _sanitizeLogs;
+    updated['auto_check_update'] = _autoUpdate;
+
+    if (widget.ctrl.saveConfig(updated)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.s.t('settings.saved'))),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.s;
+    final theme = Theme.of(context);
+    final pal = context.palette;
+    final isWide = MediaQuery.sizeOf(context).width >= 880;
+
+    return SingleChildScrollView(
+      padding: EdgeInsets.all(isWide ? 24 : 16),
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _sectionTitle(context, s.t('settings.basic')),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(s.t('settings.device_name'), style: theme.textTheme.labelMedium),
+                      const SizedBox(height: 6),
+                      TextField(controller: _nameCtrl),
+                      const SizedBox(height: 14),
+                      Text(s.t('settings.save_dir'), style: theme.textTheme.labelMedium),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _saveDirCtrl,
+                              readOnly: Platform.isAndroid,
+                              style: SynAckTheme.mono(context, fontSize: 12.5),
+                            ),
+                          ),
+                          if (!Platform.isAndroid) ...[
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: () async {
+                                final dir = await FilePicker.platform.getDirectoryPath();
+                                if (dir != null && dir.isNotEmpty) {
+                                  _saveDirCtrl.text = dir;
+                                }
+                              },
+                              child: const Text('浏览'),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Text(s.t('settings.language'), style: theme.textTheme.labelMedium),
+                      const SizedBox(height: 6),
+                      DropdownButtonFormField<String>(
+                        initialValue: _language == 'en' ? 'en' : 'zh',
+                        items: const [
+                          DropdownMenuItem(value: 'zh', child: Text('简体中文')),
+                          DropdownMenuItem(value: 'en', child: Text('English')),
+                        ],
+                        onChanged: (v) => setState(() => _language = v ?? 'zh'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              _sectionTitle(context, s.t('settings.transfer_security')),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              s.t('settings.concurrency'),
+                              style: theme.textTheme.bodyMedium,
+                            ),
+                          ),
+                          DropdownButton<int>(
+                            value: _concurrency,
+                            items: [2, 3, 4, 5, 6, 7, 8]
+                                .map((n) => DropdownMenuItem(value: n, child: Text('$n')))
+                                .toList(),
+                            onChanged: (v) => setState(() => _concurrency = v ?? 4),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 20),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              s.t('settings.conflict'),
+                              style: theme.textTheme.bodyMedium,
+                            ),
+                          ),
+                          DropdownButton<String>(
+                            value: _conflictPolicy == 'overwrite' ? 'overwrite' : 'rename',
+                            items: [
+                              DropdownMenuItem(value: 'rename', child: Text(s.t('settings.conflict_ren'))),
+                              DropdownMenuItem(value: 'overwrite', child: Text(s.t('settings.conflict_ovr'))),
+                            ],
+                            onChanged: (v) => setState(() => _conflictPolicy = v ?? 'rename'),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 20),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(s.t('settings.encrypt_name'), style: theme.textTheme.bodyMedium),
+                        value: _encryptFilename,
+                        onChanged: (v) => setState(() => _encryptFilename = v),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(s.t('settings.browser_recv'), style: theme.textTheme.bodyMedium),
+                        value: _browserReceive,
+                        onChanged: (v) => setState(() => _browserReceive = v),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(s.t('settings.sanitize_logs'), style: theme.textTheme.bodyMedium),
+                        value: _sanitizeLogs,
+                        onChanged: (v) => setState(() => _sanitizeLogs = v),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(s.t('settings.auto_update'), style: theme.textTheme.bodyMedium),
+                        value: _autoUpdate,
+                        onChanged: (v) => setState(() => _autoUpdate = v),
+                      ),
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton(
+                          onPressed: _save,
+                          child: Text(s.t('settings.save')),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              _sectionTitle(context, s.t('settings.diag_update')),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '隐私红线：无遥测、无后台外联；导出诊断包自动排除私钥与文件内容。',
+                        style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              final p = widget.ctrl.exportDiagnostics();
+                              if (p != null) {
+                                Clipboard.setData(ClipboardData(text: p));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('诊断包已导出，路径已复制：$p')),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.archive_outlined, size: 17),
+                            label: Text(s.t('settings.export_diag')),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              widget.ctrl.markRepro();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('已在日志写入「开始复现」时间标记')),
+                              );
+                            },
+                            icon: const Icon(Icons.flag_outlined, size: 17),
+                            label: Text(s.t('settings.mark_repro')),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              final info = widget.ctrl.checkUpdate();
+                              if (info == null) return;
+                              final has = info['HasUpdate'] == true || info['has_update'] == true;
+                              final latest = (info['LatestVersion'] ?? info['latest_version'] ?? '').toString();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(has ? '发现新版本 $latest，请前往 Releases 更新' : '当前已是最新版本'),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.system_update_alt_rounded, size: 17),
+                            label: Text(s.t('settings.check_update')),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              widget.ctrl.clearHistory();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('已清空传输记录')),
+                              );
+                            },
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: theme.colorScheme.error,
+                            ),
+                            icon: const Icon(Icons.delete_sweep_outlined, size: 17),
+                            label: Text(s.t('settings.clear_history')),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionTitle(BuildContext context, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 2, bottom: 8),
+      child: Text(
+        text,
+        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+              color: context.palette.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+      ),
+    );
+  }
+}

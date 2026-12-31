@@ -31,6 +31,7 @@ jobs:
         run: |
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o synack ./cmd/synack
           CGO_ENABLED=1 go build -trimpath -tags no_emoji -ldflags "-s -w" -o synack-gui ./cmd/synack-gui
+          CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o libsynack_core.so ./cmd/synack-core
 
   test-windows:
     name: Test & Build (Windows amd64)
@@ -56,3 +57,4 @@ jobs:
           go build -trimpath -ldflags "-s -w" -o synack.exe ./cmd/synack
           $env:CGO_ENABLED = "1"
           go build -trimpath -tags no_emoji -ldflags "-s -w -H=windowsgui" -o synack-gui.exe ./cmd/synack-gui
+          go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o synack_core.dll ./cmd/synack-core
