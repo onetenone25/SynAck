@@ -35,10 +35,10 @@ class _DevicesPageState extends State<DevicesPage> {
     super.dispose();
   }
 
-  Future<void> _pickAndSendFile(String target) async {
+  Future<List<String>?> _pickFilesCommon() async {
     try {
       final res = await FilePicker.platform.pickFiles(allowMultiple: true);
-      if (res == null || res.files.isEmpty) return;
+      if (res == null || res.files.isEmpty) return null;
       final paths = res.paths.whereType<String>().where((p) => p.isNotEmpty).toList();
       if (paths.isEmpty) {
         widget.ctrl.onErrorNotice?.call(
@@ -46,48 +46,99 @@ class _DevicesPageState extends State<DevicesPage> {
           '系统文件选择器未返回可用的本地文件路径（可能是云盘虚拟文件或受限 URI）。',
           '请先将文件保存到手机本地存储或「下载」目录后重新选择。',
         );
-        return;
+        return null;
       }
-      widget.ctrl.sendPaths(target, paths, bypassStun: _bypassStun);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('正在连接目标，准备发送 ${paths.length} 个文件...')),
-        );
-      }
+      return paths;
     } catch (e) {
       widget.ctrl.onErrorNotice?.call(
         '选择文件失败',
         e.toString(),
         '请尝试重新选择本地文件',
       );
+      return null;
     }
   }
 
-  Future<void> _pickAndSendFolder(String target) async {
+  Future<String?> _pickFolderCommon() async {
     try {
       final dir = await FilePicker.platform.getDirectoryPath();
-      if (dir == null || dir.isEmpty) return;
+      if (dir == null || dir.isEmpty) return null;
       if (Platform.isAndroid && !await Directory(dir).exists()) {
         widget.ctrl.onErrorNotice?.call(
           'Android 限制直接读取该文件夹',
           '受 Android 分区存储（Scoped Storage）限制，系统未授予该目录的直接路径读取权限：$dir',
-          '建议改用「选择文件发送」（支持一次多选多个文件）进行传输。',
+          '建议改用「发送文件」（支持一次多选多个文件）进行传输。',
         );
-        return;
+        return null;
       }
-      widget.ctrl.sendPaths(target, [dir], bypassStun: _bypassStun);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('正在连接目标，准备发送文件夹...')),
-        );
-      }
+      return dir;
     } catch (e) {
       widget.ctrl.onErrorNotice?.call(
         '选择文件夹失败',
         e.toString(),
-        Platform.isAndroid ? 'Android 系统限制目录直读时，可改用「选择文件发送」一次多选文件。' : null,
+        Platform.isAndroid ? 'Android 系统限制目录直读时，可改用「发送文件」一次多选文件。' : null,
+      );
+      return null;
+    }
+  }
+
+  Future<void> _pickAndSendFile(String target) async {
+    final paths = await _pickFilesCommon();
+    if (paths == null) return;
+    widget.ctrl.sendPaths(target, paths, bypassStun: _bypassStun);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('正在快传 ${paths.length} 个文件...')),
       );
     }
+  }
+
+  Future<void> _pickAndSendFolder(String target) async {
+    final dir = await _pickFolderCommon();
+    if (dir == null) return;
+    widget.ctrl.sendPaths(target, [dir], bypassStun: _bypassStun);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('正在快传文件夹...')),
+      );
+    }
+  }
+
+  Future<void> _pickAndSendInSession({required bool folder}) async {
+    if (folder) {
+      final dir = await _pickFolderCommon();
+      if (dir == null) return;
+      widget.ctrl.sendInSession([dir]);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('正在通过持久连接发送文件夹...')),
+        );
+      }
+    } else {
+      final paths = await _pickFilesCommon();
+      if (paths == null) return;
+      widget.ctrl.sendInSession(paths);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('正在通过持久连接发送 ${paths.length} 个文件...')),
+        );
+      }
+    }
+  }
+
+  void _connectWithInput() {
+    final target = _targetController.text.trim();
+    widget.ctrl.manualTarget = target;
+    if (target.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.s.t('devices.manual_hint'))),
+      );
+      return;
+    }
+    widget.ctrl.connectSession(target, bypassStun: _bypassStun);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('正在建立持久加密连接...')),
+    );
   }
 
   void _sendWithInput({required bool folder}) {
@@ -111,9 +162,14 @@ class _DevicesPageState extends State<DevicesPage> {
     final isWide = MediaQuery.sizeOf(context).width >= 880;
     final pad = isWide ? 24.0 : 16.0;
 
+    final paired = widget.ctrl.pairedSession;
     final primaryColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (paired != null) ...[
+          _buildPairedSessionCard(context, paired),
+          const SizedBox(height: 16),
+        ],
         _buildReceiveCard(context, isWide),
         const SizedBox(height: 16),
         _buildSendCard(context, isWide),
@@ -148,6 +204,145 @@ class _DevicesPageState extends State<DevicesPage> {
                 secondaryColumn,
               ],
             ),
+    );
+  }
+
+  Widget _buildPairedSessionCard(BuildContext context, PairedSessionInfo sess) {
+    final ctrl = widget.ctrl;
+    final s = widget.s;
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return Card(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: pal.success.withValues(alpha: 0.55), width: 1.2),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 9,
+                  height: 9,
+                  decoration: BoxDecoration(
+                    color: pal.success,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    s.t('session.title'),
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: pal.successContainer,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '${sess.connectionTier} · TLS 1.3',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: pal.success,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: pal.surfaceLow,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: pal.outlineVariant),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          sess.peerName,
+                          style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        '指纹 ${sess.peerFingerprint}',
+                        style: SynAckTheme.mono(context, fontSize: 12, color: pal.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    s.t('session.subtitle'),
+                    style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            if (ctrl.sending)
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: null,
+                      icon: const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      label: Text(
+                        ctrl.statusMessage.isNotEmpty ? ctrl.statusMessage : '正在发送...',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton(
+                    onPressed: ctrl.cancelTransfer,
+                    style: OutlinedButton.styleFrom(foregroundColor: theme.colorScheme.error),
+                    child: Text(s.t('files.cancel')),
+                  ),
+                ],
+              )
+            else
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _pickAndSendInSession(folder: false),
+                    icon: const Icon(Icons.upload_file_rounded, size: 18),
+                    label: Text(s.t('session.send_file')),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _pickAndSendInSession(folder: true),
+                    icon: const Icon(Icons.folder_open_rounded, size: 18),
+                    label: Text(s.t('session.send_folder')),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: ctrl.disconnectSession,
+                    style: OutlinedButton.styleFrom(foregroundColor: theme.colorScheme.error),
+                    icon: const Icon(Icons.link_off_rounded, size: 18),
+                    label: Text(s.t('session.disconnect')),
+                  ),
+                ],
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -451,7 +646,7 @@ class _DevicesPageState extends State<DevicesPage> {
               ),
             ),
             const SizedBox(height: 12),
-            if (widget.ctrl.sending)
+            if (widget.ctrl.connectingSession || widget.ctrl.sending)
               Row(
                 children: [
                   Expanded(
@@ -480,26 +675,43 @@ class _DevicesPageState extends State<DevicesPage> {
                   ),
                 ],
               )
-            else
+            else ...[
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _connectWithInput,
+                  icon: const Icon(Icons.link_rounded, size: 18),
+                  label: Text(s.t('devices.connect_session')),
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Divider(height: 1),
+              const SizedBox(height: 10),
+              Text(
+                s.t('devices.quick_send_label'),
+                style: theme.textTheme.labelSmall?.copyWith(color: pal.onSurfaceVariant),
+              ),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(
-                    child: FilledButton.icon(
+                    child: OutlinedButton.icon(
                       onPressed: () => _sendWithInput(folder: false),
-                      icon: const Icon(Icons.upload_file_rounded, size: 18),
-                      label: Text(s.t('devices.send_file')),
+                      icon: const Icon(Icons.bolt_rounded, size: 17),
+                      label: Text(s.t('devices.quick_file')),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: OutlinedButton.icon(
                       onPressed: () => _sendWithInput(folder: true),
-                      icon: const Icon(Icons.folder_open_rounded, size: 18),
-                      label: Text(s.t('devices.send_folder')),
+                      icon: const Icon(Icons.folder_open_rounded, size: 17),
+                      label: Text(s.t('devices.quick_folder')),
                     ),
                   ),
                 ],
               ),
+            ],
           ],
         ),
       ),
@@ -597,8 +809,20 @@ class _DevicesPageState extends State<DevicesPage> {
                         ),
                         const SizedBox(width: 8),
                         FilledButton(
+                          onPressed: ctrl.connectingSession
+                              ? null
+                              : () {
+                                  ctrl.connectSession(addr, bypassStun: true);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('正在与 $name 建立持久连接...')),
+                                  );
+                                },
+                          child: Text(s.t('devices.connect_short')),
+                        ),
+                        const SizedBox(width: 6),
+                        OutlinedButton(
                           onPressed: () => _pickAndSendFile(addr),
-                          child: Text(s.t('devices.send_short')),
+                          child: Text(s.t('devices.quick_short')),
                         ),
                       ],
                     ),

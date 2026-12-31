@@ -256,14 +256,18 @@ class _SynAckShellState extends State<_SynAckShell> {
                   width: 7,
                   height: 7,
                   decoration: BoxDecoration(
-                    color: ctrl.info?.state == 'idle' ? pal.success : theme.colorScheme.primary,
+                    color: (ctrl.pairedSession != null || ctrl.info?.state == 'idle')
+                        ? pal.success
+                        : theme.colorScheme.primary,
                     shape: BoxShape.circle,
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    ctrl.statusMessage.isEmpty ? s.t('status.idle') : ctrl.statusMessage,
+                    ctrl.pairedSession != null
+                        ? '已连接 · ${ctrl.pairedSession!.peerName}'
+                        : (ctrl.statusMessage.isEmpty ? s.t('status.idle') : ctrl.statusMessage),
                     style: theme.textTheme.labelSmall?.copyWith(color: pal.onSurfaceVariant),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -396,13 +400,19 @@ class _SynAckShellState extends State<_SynAckShell> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
             decoration: BoxDecoration(
-              color: (info?.ipv6Ready == true) ? pal.successContainer : pal.surfaceLow,
+              color: (ctrl.pairedSession != null || info?.ipv6Ready == true)
+                  ? pal.successContainer
+                  : pal.surfaceLow,
               borderRadius: BorderRadius.circular(999),
             ),
             child: Text(
-              (info?.ipv6Ready == true) ? 'IPv6 就绪' : '局域网',
+              ctrl.pairedSession != null
+                  ? '已连接'
+                  : ((info?.ipv6Ready == true) ? 'IPv6 就绪' : '局域网'),
               style: theme.textTheme.labelSmall?.copyWith(
-                color: (info?.ipv6Ready == true) ? pal.success : pal.onSurfaceVariant,
+                color: (ctrl.pairedSession != null || info?.ipv6Ready == true)
+                    ? pal.success
+                    : pal.onSurfaceVariant,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -446,7 +456,7 @@ class _SynAckShellState extends State<_SynAckShell> {
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          if (ctrl.sending || (active != null && active.state != 'completed')) ...[
+          if (ctrl.connectingSession || ctrl.sending || (active != null && active.state != 'completed')) ...[
             const SizedBox(width: 8),
             TextButton(
               onPressed: ctrl.cancelTransfer,

@@ -99,14 +99,16 @@ type DialExtraConnFunc func(ctx context.Context, transferID string, connIndex in
 
 // SendOptions configures the sender side of a file or directory transfer.
 type SendOptions struct {
-	ChunkSize     int32
-	Concurrency   int // Desired max parallel connections (default 4, clamped 1..8)
-	IdleTimeout   time.Duration
-	Controller    *Controller
-	RateLimitBPS  int64
-	DialExtraConn DialExtraConnFunc
-	OnProgress    ProgressFunc
-	Logger        *logx.Logger
+	ChunkSize       int32
+	Concurrency     int // Desired max parallel connections (default 4, clamped 1..8)
+	IdleTimeout     time.Duration
+	Controller      *Controller
+	RateLimitBPS    int64
+	DialExtraConn   DialExtraConnFunc
+	ExtraConns      <-chan net.Conn       // Optional inbound extra connections (used when Listener sends to Connector behind NAT/firewall)
+	OnManifestBuilt func(transferID string) // Optional hook called right before sending MsgManifest (e.g. to register ExtraConns route)
+	OnProgress      ProgressFunc
+	Logger          *logx.Logger
 }
 
 // ReceiveOptions configures the receiver side of a file or directory transfer.
@@ -202,8 +204,12 @@ func SendManifest(ctx context.Context, primaryConn net.Conn, m manifest.Manifest
 		opts.IdleTimeout = DefaultIdleTimeout
 	}
 	wantConc := clampConcurrency(opts.Concurrency)
-	if opts.DialExtraConn == nil {
+	if opts.DialExtraConn == nil && opts.ExtraConns == nil {
 		wantConc = 1
+	}
+
+	if opts.OnManifestBuilt != nil {
+		opts.OnManifestBuilt(m.TransferID)
 	}
 
 	totalSize := m.TotalSize()
@@ -386,8 +392,8 @@ func SendManifest(ctx context.Context, primaryConn net.Conn, m manifest.Manifest
 					primaryErrOnce.Do(func() {
 						primaryErr = logx.NewError(logx.ErrTransferFailed, fmt.Sprintf("接收端报告失败: %s", done.Message), "请查看接收端日志并重试", nil)
 					})
-					cancelRun()
 				}
+				cancelRun()
 				return
 
 			case protocol.MsgCancel:
@@ -413,7 +419,8 @@ func SendManifest(ctx context.Context, primaryConn net.Conn, m manifest.Manifest
 	wg.Add(1)
 	go serveOne(primaryConn, true)
 
-	// Dial N-1 extra parallel data connections concurrently if negotiated > 1.
+	// Dial N-1 extra parallel data connections concurrently if negotiated > 1,
+	// OR serve inbound ExtraConns when Listener is sending to Connector.
 	if negotiated > 1 && opts.DialExtraConn != nil {
 		for i := 1; i < negotiated; i++ {
 			connIdx := i
@@ -434,6 +441,26 @@ func SendManifest(ctx context.Context, primaryConn net.Conn, m manifest.Manifest
 				serveOne(extra, false)
 			}()
 		}
+	} else if negotiated > 1 && opts.ExtraConns != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case extra, ok := <-opts.ExtraConns:
+					if !ok {
+						return
+					}
+					if extra == nil {
+						continue
+					}
+					wg.Add(1)
+					go serveOne(extra, false)
+				}
+			}
+		}()
 	}
 
 	wg.Wait()

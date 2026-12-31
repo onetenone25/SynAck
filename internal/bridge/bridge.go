@@ -207,6 +207,11 @@ func (b *Bridge) forwardEvents(evCh <-chan service.Event) {
 			b.pushEvent("notice", map[string]any{
 				"message": ev.Message,
 			})
+		case service.EventSessionChanged:
+			b.pushEvent("session_changed", map[string]any{
+				"session": ev.Session,
+				"message": ev.Message,
+			})
 		}
 	}
 }
@@ -305,6 +310,13 @@ func (b *Bridge) Handle(reqJSON string) string {
 		return encodeOK(map[string]any{"stopped": true})
 	case "send_paths":
 		return b.cmdSendPaths(req.Args)
+	case "connect_session":
+		return b.cmdConnectSession(req.Args)
+	case "disconnect_session":
+		disconnected := b.App.DisconnectSession("手动断开连接")
+		return encodeOK(map[string]any{"disconnected": disconnected})
+	case "send_in_session":
+		return b.cmdSendInSession(req.Args)
 	case "pause_transfer":
 		return b.cmdControlTransfer("pause")
 	case "resume_transfer":
@@ -364,6 +376,7 @@ func (b *Bridge) cmdGetInfo() map[string]any {
 		"save_dir":         b.App.Config.SaveDir,
 		"ipv6_ready":       ipv6.HasGlobalIPv6,
 		"ipv6_summary":     ipv6.Summary,
+		"active_session":   b.App.ActiveSessionInfo(),
 		"config":           b.App.Config,
 	}
 }
@@ -589,6 +602,120 @@ func (b *Bridge) cmdSendPaths(raw json.RawMessage) string {
 		b.pushEvent("send_done", map[string]any{
 			"ok":      true,
 			"message": "文件已通过 BLAKE3 完整校验并送达对方",
+		})
+	}()
+
+	return encodeOK(map[string]any{"sending": true})
+}
+
+func (b *Bridge) cmdConnectSession(raw json.RawMessage) string {
+	var args struct {
+		Target     string `json:"target"`
+		BypassSTUN bool   `json:"bypass_stun"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "连接参数无效", "", err))
+	}
+	target := strings.TrimSpace(args.Target)
+	if target == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "请提供目标连接码或 IP:端口", "", nil))
+	}
+
+	connCtx, connCancel := context.WithCancel(context.Background())
+	b.mu.Lock()
+	if b.sendCancel != nil {
+		b.sendCancel()
+	}
+	b.sendCancel = connCancel
+	b.mu.Unlock()
+
+	isDirect := isDirectHostPort(target)
+	scfg := service.SessionConnectConfig{
+		BypassSTUN:     args.BypassSTUN,
+		AcceptManifest: b.requestOffer,
+		NewController: func() *transfer.Controller {
+			ctrl := transfer.NewController()
+			b.mu.Lock()
+			b.activeCtrl = ctrl
+			b.mu.Unlock()
+			return ctrl
+		},
+	}
+
+	go func() {
+		defer func() {
+			connCancel()
+			b.mu.Lock()
+			b.sendCancel = nil
+			b.mu.Unlock()
+		}()
+		var (
+			info *service.PairedSessionInfo
+			err  error
+		)
+		if isDirect {
+			info, err = b.App.ConnectPersistentDirect(connCtx, target, scfg, b.requestVerify)
+		} else {
+			info, err = b.App.ConnectPersistentWithCode(connCtx, target, scfg, b.requestVerify)
+		}
+		if err != nil {
+			b.pushEvent("connect_done", map[string]any{
+				"ok":    false,
+				"error": errorDetails(err, err.Error()),
+			})
+			return
+		}
+		b.pushEvent("connect_done", map[string]any{
+			"ok":      true,
+			"session": info,
+			"message": fmt.Sprintf("已与 %s 建立持久加密连接，现在可双向随时互传文件", info.PeerName),
+		})
+	}()
+
+	return encodeOK(map[string]any{"connecting": true})
+}
+
+func (b *Bridge) cmdSendInSession(raw json.RawMessage) string {
+	var args struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || len(args.Paths) == 0 {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "请选择要发送的文件或文件夹", "", err))
+	}
+	if b.App.ActiveSessionInfo() == nil {
+		return encodeErr(logx.NewError(logx.ErrInvalidState, "当前未建立持久连接", "请先点击「建立持久连接」与对方配对", nil))
+	}
+
+	sendCtx, sendCancel := context.WithCancel(context.Background())
+	ctrl := transfer.NewController()
+	b.mu.Lock()
+	if b.sendCancel != nil {
+		b.sendCancel()
+	}
+	b.sendCancel = sendCancel
+	b.activeCtrl = ctrl
+	b.mu.Unlock()
+
+	go func() {
+		defer func() {
+			sendCancel()
+			b.mu.Lock()
+			b.sendCancel = nil
+			b.mu.Unlock()
+		}()
+		_, err := b.App.SendPathsInSession(sendCtx, args.Paths, service.SendConfig{
+			Controller: ctrl,
+		})
+		if err != nil {
+			b.pushEvent("send_done", map[string]any{
+				"ok":    false,
+				"error": errorDetails(err, err.Error()),
+			})
+			return
+		}
+		b.pushEvent("send_done", map[string]any{
+			"ok":      true,
+			"message": "文件已通过 BLAKE3 完整校验并送达对方（持久连接保持中）",
 		})
 	}()
 

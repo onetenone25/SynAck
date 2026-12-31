@@ -35,6 +35,13 @@ const (
 	MsgDone             uint8 = 0x14
 	MsgCancel           uint8 = 0x15
 	MsgError            uint8 = 0x1F
+
+	// Persistent bidirectional session control messages (v0.3.0+).
+	MsgSessionStartTransfer uint8 = 0x20
+	MsgSessionTransferReady uint8 = 0x21
+	MsgSessionPing          uint8 = 0x22
+	MsgSessionPong          uint8 = 0x23
+	MsgSessionBye           uint8 = 0x24
 )
 
 // Frame flags.
@@ -45,10 +52,11 @@ const (
 
 // Capability bits advertised during handshake (Section 7.2 / 7.3).
 const (
-	CapSingleFile uint16 = 1 << 0
-	CapResume     uint16 = 1 << 1
-	CapDirectory  uint16 = 1 << 2
-	CapFilenameE2E uint16 = 1 << 3
+	CapSingleFile           uint16 = 1 << 0
+	CapResume               uint16 = 1 << 1
+	CapDirectory            uint16 = 1 << 2
+	CapFilenameE2E          uint16 = 1 << 3
+	CapBidirectionalSession uint16 = 1 << 4
 )
 
 // Frame represents a single wire-level protocol message.
@@ -185,6 +193,26 @@ type AttachDataPayload struct {
 type AttachAckPayload struct {
 	Accepted bool   `json:"accepted"`
 	Message  string `json:"message,omitempty"`
+}
+
+// SessionStartTransferPayload announces a file/directory transfer inside an
+// already-verified persistent bidirectional session.
+type SessionStartTransferPayload struct {
+	SessionTransferID string `json:"session_transfer_id"`
+	SenderRole        string `json:"sender_role"` // "connector" | "listener"
+}
+
+// SessionTransferReadyPayload acknowledges readiness to accept the transfer's
+// authenticated data sub-connection(s).
+type SessionTransferReadyPayload struct {
+	SessionTransferID string `json:"session_transfer_id"`
+	Accepted          bool   `json:"accepted"`
+	Message           string `json:"message,omitempty"`
+}
+
+// SessionByePayload signals an explicit manual disconnect or graceful app shutdown.
+type SessionByePayload struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 // ComputeAttachMAC binds a sub-connection to BOTH the primary verified session secret

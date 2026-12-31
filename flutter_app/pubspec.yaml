@@ -1,7 +1,7 @@
 name: synack_flutter
 description: 握手 SynAck — 跨平台零中转加密直连文件传输工具（Flutter 三端界面）
 publish_to: 'none'
-version: 0.2.2+4
+version: 0.3.0+5
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

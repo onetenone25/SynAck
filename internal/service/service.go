@@ -41,11 +41,12 @@ const (
 type EventKind string
 
 const (
-	EventStateChanged EventKind = "state_changed"
-	EventProgress     EventKind = "progress"
-	EventPeerList     EventKind = "peer_list"
-	EventNotice       EventKind = "notice"
-	EventError        EventKind = "error"
+	EventStateChanged   EventKind = "state_changed"
+	EventProgress       EventKind = "progress"
+	EventPeerList       EventKind = "peer_list"
+	EventNotice         EventKind = "notice"
+	EventError          EventKind = "error"
+	EventSessionChanged EventKind = "session_changed"
 )
 
 // Event is emitted to all UI/CLI subscribers whenever state or progress changes.
@@ -56,6 +57,7 @@ type Event struct {
 	Message  string
 	Progress *transfer.Progress
 	Peers    []discovery.Peer
+	Session  *PairedSessionInfo
 	Err      error
 }
 
@@ -95,6 +97,9 @@ type App struct {
 
 	sessMu   sync.RWMutex
 	sessions map[string]*attachedSession
+
+	pairedMu sync.RWMutex
+	paired   *PairedSession
 }
 
 // NewApp initializes storage, structured logging, DPAPI/file identity key, config, and trust store.
@@ -168,6 +173,7 @@ func NewApp(dataDirOverride string) (*App, error) {
 
 // Close flushes logs and releases resources cleanly.
 func (a *App) Close() error {
+	a.DisconnectSession("程序已关闭")
 	a.mu.Lock()
 	for id, ch := range a.subscribers {
 		close(ch)
@@ -434,7 +440,7 @@ func (a *App) dispatchIncomingConn(
 	hs, err := handshake.AsListenerWithEstablishedTLS(ctx, ch, firstFrame.Payload, handshake.Options{
 		Identity:     a.Identity,
 		DeviceName:   a.Config.DeviceName,
-		Capabilities: protocol.CapSingleFile | protocol.CapResume | protocol.CapDirectory,
+		Capabilities: sessionCapabilities,
 		IsLAN:        isLAN,
 		TrustStore:   a.TrustStore,
 		RateLimiter:  a.RateLimiter,
@@ -444,6 +450,13 @@ func (a *App) dispatchIncomingConn(
 	if err != nil {
 		a.setState(StateFailed, err.Error())
 		return nil, true, err
+	}
+
+	// If Connector explicitly requested a persistent bidirectional session (v0.3.0+),
+	// keep hs.Channel as the dedicated encrypted control channel until manual disconnect!
+	if hs.PeerCapabilities&protocol.CapBidirectionalSession != 0 {
+		a.runListenerSession(ctx, hs, isLAN, saveDir, concurrency, rcfg)
+		return nil, false, nil
 	}
 
 	a.setState(StateTransferring, fmt.Sprintf("握手通过，准备接收来自 %s 的文件", hs.PeerName))

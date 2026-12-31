@@ -31,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.2.2').toString(),
+        appVersion: (m['app_version'] ?? '0.3.0').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
@@ -123,6 +123,39 @@ class OfferPrompt {
   final int totalSize;
 }
 
+class PairedSessionInfo {
+  const PairedSessionInfo({
+    required this.sessionId,
+    required this.role,
+    required this.peerDeviceId,
+    required this.peerName,
+    required this.peerFingerprint,
+    required this.remoteAddr,
+    required this.isLan,
+    required this.connectionTier,
+  });
+
+  final String sessionId;
+  final String role;
+  final String peerDeviceId;
+  final String peerName;
+  final String peerFingerprint;
+  final String remoteAddr;
+  final bool isLan;
+  final String connectionTier;
+
+  factory PairedSessionInfo.fromJson(Map<String, dynamic> m) => PairedSessionInfo(
+        sessionId: (m['session_id'] ?? '').toString(),
+        role: (m['role'] ?? '').toString(),
+        peerDeviceId: (m['peer_device_id'] ?? '').toString(),
+        peerName: (m['peer_name'] ?? 'Unknown').toString(),
+        peerFingerprint: (m['peer_fingerprint'] ?? '').toString(),
+        remoteAddr: (m['remote_addr'] ?? '').toString(),
+        isLan: m['is_lan'] == true,
+        connectionTier: (m['connection_tier'] ?? '直连').toString(),
+      );
+}
+
 class AppController extends ChangeNotifier {
   SynAckFFI? _ffi;
   StreamSubscription<Map<String, dynamic>>? _sub;
@@ -140,10 +173,12 @@ class AppController extends ChangeNotifier {
   bool discoverable = false;
   bool receivingRemote = false;
   bool generatingCode = false;
+  bool connectingSession = false;
   bool sending = false;
   int? listeningPort;
   String manualTarget = '';
 
+  PairedSessionInfo? pairedSession;
   ReceiveSessionInfo? receiveInfo;
   ActiveProgress? activeProgress;
   bool isPaused = false;
@@ -162,9 +197,10 @@ class AppController extends ChangeNotifier {
 
   bool get isConnectingOrActive {
     final st = info?.state ?? 'idle';
-    return sending ||
+    return connectingSession ||
+        sending ||
         generatingCode ||
-        st == 'connected' ||
+        (st == 'connected' && pairedSession == null) ||
         st == 'handshaking' ||
         st == 'awaiting_verify' ||
         st == 'transferring';
@@ -201,6 +237,11 @@ class AppController extends ChangeNotifier {
     if (infoRes['ok'] == true && infoRes['data'] is Map<String, dynamic>) {
       final d = infoRes['data'] as Map<String, dynamic>;
       info = DeviceInfo.fromJson(d);
+      if (d['active_session'] is Map<String, dynamic>) {
+        pairedSession = PairedSessionInfo.fromJson(d['active_session'] as Map<String, dynamic>);
+      } else if (d.containsKey('active_session') && d['active_session'] == null) {
+        pairedSession = null;
+      }
       if (d['config'] is Map<String, dynamic>) {
         config = Map<String, dynamic>.from(d['config'] as Map);
       }
@@ -221,6 +262,8 @@ class AppController extends ChangeNotifier {
     final st = info?.state ?? 'idle';
     final shouldRun = discoverable ||
         receivingRemote ||
+        pairedSession != null ||
+        connectingSession ||
         sending ||
         st == 'connected' ||
         st == 'handshaking' ||
@@ -235,13 +278,15 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    final effTitle = title ?? '握手 SynAck';
+    final effTitle = title ?? (pairedSession != null ? '握手 SynAck · 已连接' : '握手 SynAck');
     final effText = text ??
-        (statusMessage.isNotEmpty
-            ? statusMessage
-            : (receivingRemote
-                ? '正在等待异地连接码接入'
-                : (discoverable ? '正在等待局域网连接' : '正在传输文件')));
+        (pairedSession != null && !sending && st != 'transferring'
+            ? '已与 ${pairedSession!.peerName} 保持加密连接（可双向随时互传）'
+            : (statusMessage.isNotEmpty
+                ? statusMessage
+                : (receivingRemote
+                    ? '正在等待异地连接码接入'
+                    : (discoverable ? '正在等待局域网连接' : '正在传输文件'))));
 
     if (!_fgActive) {
       _fgActive = true;
@@ -397,6 +442,46 @@ class AppController extends ChangeNotifier {
           firstFile: (data['first_file'] ?? '').toString(),
           totalSize: ((data['total_size'] ?? 0) as num).toInt(),
         ));
+        break;
+
+      case 'session_changed':
+        final rawSess = data['session'];
+        final msg = (data['message'] ?? '').toString();
+        if (rawSess is Map<String, dynamic>) {
+          pairedSession = PairedSessionInfo.fromJson(rawSess);
+          connectingSession = false;
+          if (msg.isNotEmpty) {
+            onInfoNotice?.call(msg);
+          }
+        } else {
+          final hadSession = pairedSession != null;
+          pairedSession = null;
+          connectingSession = false;
+          if (hadSession && msg.isNotEmpty) {
+            onInfoNotice?.call(msg);
+          }
+        }
+        notifyListeners();
+        _syncForegroundService();
+        break;
+
+      case 'connect_done':
+        connectingSession = false;
+        if (data['ok'] == true) {
+          if (data['session'] is Map<String, dynamic>) {
+            pairedSession = PairedSessionInfo.fromJson(data['session'] as Map<String, dynamic>);
+          }
+        } else if (data['error'] is Map<String, dynamic>) {
+          final err = data['error'] as Map<String, dynamic>;
+          final code = (err['code'] ?? '').toString();
+          onErrorNotice?.call(
+            code.isEmpty ? '建立连接失败' : '建立连接失败 ($code)',
+            (err['message'] ?? '未知错误').toString(),
+            err['suggestion']?.toString(),
+          );
+        }
+        refreshAll();
+        _syncForegroundService();
         break;
 
       case 'send_done':
@@ -561,6 +646,62 @@ class AppController extends ChangeNotifier {
     _ffi!.call('scan_lan', {'duration_ms': 3000});
   }
 
+  void connectSession(String target, {bool bypassStun = false}) {
+    if (_ffi == null) return;
+    connectingSession = true;
+    statusMessage = '正在解析目标并建立持久加密连接...';
+    notifyListeners();
+    _syncForegroundService(text: '正在建立持久加密连接...');
+
+    final res = _ffi!.call('connect_session', {
+      'target': target,
+      'bypass_stun': bypassStun,
+    });
+    if (res['ok'] != true) {
+      connectingSession = false;
+      statusMessage = '';
+      notifyListeners();
+      _syncForegroundService();
+      onErrorNotice?.call(
+        '建立连接失败',
+        (res['error'] ?? '').toString(),
+        res['suggestion']?.toString(),
+      );
+    }
+  }
+
+  void disconnectSession() {
+    if (_ffi == null) return;
+    _ffi!.call('disconnect_session');
+    pairedSession = null;
+    connectingSession = false;
+    notifyListeners();
+    _syncForegroundService();
+  }
+
+  void sendInSession(List<String> paths) {
+    if (_ffi == null) return;
+    sending = true;
+    statusMessage = '正在通过持久连接发送文件...';
+    notifyListeners();
+    _syncForegroundService(text: '正在发送文件...');
+
+    final res = _ffi!.call('send_in_session', {
+      'paths': paths,
+    });
+    if (res['ok'] != true) {
+      sending = false;
+      statusMessage = '';
+      notifyListeners();
+      _syncForegroundService();
+      onErrorNotice?.call(
+        '发送失败',
+        (res['error'] ?? '').toString(),
+        res['suggestion']?.toString(),
+      );
+    }
+  }
+
   void sendPaths(String target, List<String> paths, {bool bypassStun = false}) {
     if (_ffi == null) return;
     sending = true;
@@ -598,8 +739,8 @@ class AppController extends ChangeNotifier {
 
   void cancelTransfer() {
     _ffi?.call('cancel_transfer');
-    if (sending) {
-      statusMessage = '正在取消连接/传输...';
+    if (sending || connectingSession) {
+      statusMessage = '正在取消...';
       notifyListeners();
     }
   }
