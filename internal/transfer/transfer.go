@@ -364,6 +364,11 @@ func SendManifest(ctx context.Context, primaryConn net.Conn, m manifest.Manifest
 				}
 				if limiter != nil {
 					if err := limiter.Wait(runCtx, int64(n)); err != nil {
+						if ctx.Err() != nil {
+							primaryErrOnce.Do(func() {
+								primaryErr = logx.NewError(logx.ErrTransferCancelled, "发送方已取消传输", "", ctx.Err())
+							})
+						}
 						return
 					}
 				}
@@ -466,6 +471,9 @@ func SendManifest(ctx context.Context, primaryConn net.Conn, m manifest.Manifest
 	wg.Wait()
 	if primaryErr != nil {
 		return m, primaryErr
+	}
+	if ctx.Err() != nil {
+		return m, logx.NewError(logx.ErrTransferCancelled, "发送方已取消传输", "", ctx.Err())
 	}
 
 	emitProgress(opts.OnProgress, calcMultiProgress(m.TransferID, displayName, len(m.Files), len(m.Files), totalSize, totalSize, 0, start, "completed"))
