@@ -52,6 +52,9 @@ type GUI struct {
 	refreshFiles   func()
 	refreshTrusted func()
 	tabs           *container.AppTabs
+
+	// Optional hook invoked immediately after a modal dialog finishes Show() (used in unit tests).
+	onModalShown func()
 }
 
 var fyneLangOnce sync.Once
@@ -294,6 +297,9 @@ func (g *GUI) showVerifyModal(ctx context.Context, req handshake.VerifyRequest) 
 		d.SetConfirmText(g.t("verify.accept"))
 		d.SetDismissText(g.t("verify.reject"))
 		d.Show()
+		if g.onModalShown != nil {
+			g.onModalShown()
+		}
 	})
 
 	select {
@@ -326,6 +332,9 @@ func (g *GUI) showOfferModal(ctx context.Context, peerName string, m manifest.Ma
 		d.SetConfirmText(g.t("offer.accept"))
 		d.SetDismissText(g.t("offer.reject"))
 		d.Show()
+		if g.onModalShown != nil {
+			g.onModalShown()
+		}
 	})
 
 	select {

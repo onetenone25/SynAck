@@ -183,6 +183,14 @@ func TestGUIVerifyModalNoBackdoorAndDecisionFlow(t *testing.T) {
 				KeyChanged:       true,
 			}
 
+			shown := make(chan struct{}, 1)
+			g.onModalShown = func() {
+				select {
+				case shown <- struct{}{}:
+				default:
+				}
+			}
+
 			type result struct {
 				ok  bool
 				err error
@@ -193,6 +201,11 @@ func TestGUIVerifyModalNoBackdoorAndDecisionFlow(t *testing.T) {
 				done <- result{ok: ok, err: err}
 			}()
 
+			select {
+			case <-shown:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for verify modal to finish Show()")
+			}
 			top := waitForTopOverlay(t, g.win)
 
 			var foundCode, foundKeyWarn bool
@@ -256,12 +269,25 @@ func TestGUIOfferModalShowsDetailsAndResponds(t *testing.T) {
 		},
 	}
 
+	shown := make(chan struct{}, 1)
+	g.onModalShown = func() {
+		select {
+		case shown <- struct{}{}:
+		default:
+		}
+	}
+
 	done := make(chan bool, 1)
 	go func() {
 		ok, _ := g.showOfferModal(context.Background(), "Alice-Laptop", m)
 		done <- ok
 	}()
 
+	select {
+	case <-shown:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for offer modal to finish Show()")
+	}
 	top := waitForTopOverlay(t, g.win)
 	var sawSender, sawFile bool
 	var acceptBtn *widget.Button

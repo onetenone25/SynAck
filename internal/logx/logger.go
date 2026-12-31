@@ -61,7 +61,8 @@ type Logger struct {
 
 	ch     chan Entry
 	done   chan struct{}
-	closed atomic.Bool
+	sendMu sync.RWMutex
+	closed bool
 
 	mu          sync.Mutex
 	currentFile *os.File
@@ -119,16 +120,22 @@ func (l *Logger) Close() error {
 	if l == nil {
 		return nil
 	}
-	if l.closed.CompareAndSwap(false, true) {
-		close(l.ch)
-		<-l.done
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if l.currentFile != nil {
-			err := l.currentFile.Close()
-			l.currentFile = nil
-			return err
-		}
+	l.sendMu.Lock()
+	if l.closed {
+		l.sendMu.Unlock()
+		return nil
+	}
+	l.closed = true
+	close(l.ch)
+	l.sendMu.Unlock()
+
+	<-l.done
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.currentFile != nil {
+		err := l.currentFile.Close()
+		l.currentFile = nil
+		return err
 	}
 	return nil
 }
@@ -192,7 +199,12 @@ func (l *Logger) StateChange(module, from, to, reason string, fields map[string]
 }
 
 func (l *Logger) log(level Level, module, code, msg, suggestion, stack string, fields map[string]any) {
-	if l == nil || l.closed.Load() {
+	if l == nil {
+		return
+	}
+	l.sendMu.RLock()
+	if l.closed {
+		l.sendMu.RUnlock()
 		return
 	}
 	entry := Entry{
@@ -206,11 +218,12 @@ func (l *Logger) log(level Level, module, code, msg, suggestion, stack string, f
 		Stack:      stack,
 	}
 
-	// Non-blocking send so logging can never stall file transfers.
+	// Non-blocking send under RLock so logging never races with Close() and never stalls transfers.
 	select {
 	case l.ch <- entry:
 	default:
 	}
+	l.sendMu.RUnlock()
 }
 
 func (l *Logger) loop() {

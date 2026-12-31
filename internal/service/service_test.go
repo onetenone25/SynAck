@@ -213,24 +213,27 @@ func TestStage2ServiceParallelResumeAndDirectory(t *testing.T) {
 	const size64MB int64 = 64 * 1024 * 1024
 	src := &streamVirtualSource{name: "big-resumable-64mb.bin", size: size64MB}
 
-	// Subscribe to appB progress so we cancel run 1 deterministically after ~16MB is written.
+	// Subscribe to appB progress so we cancel run 1 deterministically after ~8MB is written.
 	evB, unsubB := appB.Subscribe()
 	defer unsubB()
 
 	run1Ctx, cancelRun1 := context.WithCancel(context.Background())
+	ctrl1 := transfer.NewController()
 	go func() {
 		for ev := range evB {
-			if ev.Kind == EventProgress && ev.Progress != nil && ev.Progress.BytesDone >= 16*1024*1024 {
+			if ev.Kind == EventProgress && ev.Progress != nil && ev.Progress.BytesDone >= 8*1024*1024 {
+				ctrl1.Cancel()
 				cancelRun1()
 				return
 			}
 		}
 	}()
 
-	// Cap Run 1 rate to 40 MB/s so mid-transfer cancellation triggers deterministically before 64MB finishes.
+	// Cap Run 1 rate to 16 MB/s so mid-transfer cancellation triggers deterministically before 64MB finishes.
 	_, err = appA.SendSourceWithConfig(run1Ctx, addr, src, SendConfig{
 		Concurrency:  4,
-		RateLimitBPS: 40 * 1024 * 1024,
+		RateLimitBPS: 16 * 1024 * 1024,
+		Controller:   ctrl1,
 	}, func(_ context.Context, _ handshake.VerifyRequest) (bool, error) {
 		return true, nil
 	})

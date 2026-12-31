@@ -347,9 +347,9 @@ func TestDialLadderStrictOrder(t *testing.T) {
 	if res.Report.Attempts[0].Tier != TierIPv6Direct {
 		t.Fatalf("first attempt tier = %v, want TierIPv6Direct", res.Report.Attempts[0].Tier)
 	}
-	waitFor(t, time.Second, func() bool { return *tier1Accepted == 1 })
-	if *tier2Accepted != 0 || *tier4Accepted != 0 {
-		t.Fatalf("lower tiers must not be dialed, t2=%d t4=%d", *tier2Accepted, *tier4Accepted)
+	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(tier1Accepted) == 1 })
+	if atomic.LoadInt32(tier2Accepted) != 0 || atomic.LoadInt32(tier4Accepted) != 0 {
+		t.Fatalf("lower tiers must not be dialed, t2=%d t4=%d", atomic.LoadInt32(tier2Accepted), atomic.LoadInt32(tier4Accepted))
 	}
 }
 
@@ -409,8 +409,8 @@ func TestDialLadderBypassSTUNSkipsTier3(t *testing.T) {
 			t.Fatalf("Tier 3 must be skipped when BypassSTUN=true, got attempt %+v", a)
 		}
 	}
-	if *stunAccepted != 0 {
-		t.Fatalf("Tier 3 TCP endpoint must not be dialed, got %d accepts", *stunAccepted)
+	if got := atomic.LoadInt32(stunAccepted); got != 0 {
+		t.Fatalf("Tier 3 TCP endpoint must not be dialed, got %d accepts", got)
 	}
 	if got := stunSrv.packetCount(); got != 0 {
 		t.Fatalf("BypassSTUN must send zero STUN packets, got %d", got)
@@ -439,7 +439,7 @@ func TestDialLadderSTUNTierProbesAndDials(t *testing.T) {
 	if res.Tier != TierSTUN {
 		t.Fatalf("chosen tier = %v, want TierSTUN", res.Tier)
 	}
-	waitFor(t, time.Second, func() bool { return *stunAccepted == 1 })
+	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(stunAccepted) == 1 })
 	if stunSrv.packetCount() == 0 {
 		t.Fatal("STUN self-probe should have sent at least one packet")
 	}
