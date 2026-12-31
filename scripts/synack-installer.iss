@@ -9,7 +9,7 @@
 ;   iscc /DAppVersion=0.1.0 /DArch=amd64 /DBinaryPath=..\dist\synack-0.1.0-windows-amd64.exe scripts\synack-installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #ifndef Arch
   #define Arch "amd64"

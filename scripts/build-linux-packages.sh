@@ -3,7 +3,7 @@
 # Run on a Linux host with Go, gcc, libgl1-mesa-dev, xorg-dev installed.
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.1.1}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 ICON_SRC="$ROOT_DIR/assets/icon.png"
@@ -86,7 +86,11 @@ EOF
     RPM_TOP="$DIST_DIR/rpmbuild"
     rm -rf "$RPM_TOP"
     mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+    printf '%s' "$DESKTOP_CONTENT" > "$RPM_TOP/SOURCES/synack.desktop"
     cat > "$RPM_TOP/SPECS/synack.spec" <<EOF
+%global debug_package %{nil}
+%global _build_id_links none
+
 Name:           synack
 Version:        ${VERSION}
 Release:        1
@@ -99,13 +103,22 @@ Verified handshake (TLS 1.3 + Ed25519 + 12-digit code), IPv6-first direct
 transfer, BLAKE3 chunk and whole-file integrity, zero self-hosted servers.
 
 %install
-mkdir -p %{buildroot}/usr/local/bin %{buildroot}/usr/share/applications %{buildroot}/usr/share/doc/synack
+mkdir -p %{buildroot}/usr/local/bin \
+         %{buildroot}/usr/share/applications \
+         %{buildroot}/usr/share/icons/hicolor/512x512/apps \
+         %{buildroot}/usr/share/doc/synack
 cp "$DIST_DIR/synack-${VERSION}-linux-amd64" %{buildroot}/usr/local/bin/synack
 chmod 755 %{buildroot}/usr/local/bin/synack
+cp "$RPM_TOP/SOURCES/synack.desktop" %{buildroot}/usr/share/applications/synack.desktop
+if [ -f "$ICON_SRC" ]; then
+  cp "$ICON_SRC" %{buildroot}/usr/share/icons/hicolor/512x512/apps/synack.png
+fi
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$ROOT_DIR/THIRD-PARTY-NOTICES.md" %{buildroot}/usr/share/doc/synack/
 
 %files
 /usr/local/bin/synack
+/usr/share/applications/synack.desktop
+/usr/share/icons/hicolor/512x512/apps/synack.png
 /usr/share/doc/synack/*
 EOF
     rpmbuild --define "_topdir $RPM_TOP" -bb "$RPM_TOP/SPECS/synack.spec"

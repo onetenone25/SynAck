@@ -35,6 +35,7 @@ type Config struct {
 	LogLevel          string         `json:"log_level"`          // default "detailed"
 	SanitizeLogs      bool           `json:"sanitize_logs"`      // default false
 	Language          string         `json:"language"`           // "zh" or "en"
+	AutoCheckUpdate   bool           `json:"auto_check_update"`  // default true: auto check GitHub Releases for clean updates
 	STUNServers       []string       `json:"stun_servers,omitempty"`
 }
 
@@ -52,6 +53,7 @@ func DefaultConfig() Config {
 		LogLevel:        "detailed",
 		SanitizeLogs:    false,
 		Language:        "zh",
+		AutoCheckUpdate: true,
 	}
 }
 

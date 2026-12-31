@@ -36,6 +36,9 @@ func main() {
 	}
 	defer svc.Close()
 
+	// Clean up any leftover .old binary or temporary staging files from a completed self-update.
+	svc.CleanupStaleUpdates()
+
 	if err := ui.RunWithOptions(svc, ui.RunOptions{MemProbeAfter: *memProbe}); err != nil {
 		fmt.Fprintf(os.Stderr, "运行界面失败: %v\n", err)
 		showStartupError(err)

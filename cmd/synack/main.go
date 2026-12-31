@@ -52,8 +52,8 @@ func main() {
 		runHistory(args)
 	case "diag":
 		runDiag(args)
-	case "check-update":
-		runCheckUpdate(ctx, args)
+	case "check-update", "update":
+		runCheckUpdate(ctx, args, sub == "update")
 	case "share":
 		runBrowserShare(ctx, args)
 	case "version", "-v", "--version":
@@ -103,7 +103,8 @@ func printUsage() {
   synack history list | clear              查看或清空传输记录
   synack diag export [--out <zip路径>]     一键导出诊断包（含日志/IPv6/配置，绝不含私钥）
   synack diag mark "<备注>"                在日志中插入「开始复现」时间戳标记
-  synack check-update                      手动检查 GitHub Releases 最新版本（仅点击/运行才联网）
+  synack check-update [--apply]            检查 GitHub Releases 最新版本（加 --apply 自动下载校验并干净升级）
+  synack update                            从 GitHub Releases 自动拉取最新版校验并干净升级
   synack share <文件路径> [--port <端口>]  浏览器接收备选入口（一次性随机口令链接，Ctrl+C 即停）
 `, version.AppVersion)
 }
@@ -677,9 +678,10 @@ func runDiag(args []string) {
 	}
 }
 
-func runCheckUpdate(ctx context.Context, args []string) {
+func runCheckUpdate(ctx context.Context, args []string, autoApply bool) {
 	fs := flag.NewFlagSet("check-update", flag.ExitOnError)
 	apiURL := fs.String("api", "", "自定义 Releases API 地址")
+	apply := fs.Bool("apply", autoApply, "发现新版本时自动下载、校验 SHA-256 并干净升级")
 	dataDir := fs.String("data-dir", "", "自定义数据目录")
 	_ = fs.Parse(args)
 
@@ -688,21 +690,40 @@ func runCheckUpdate(ctx context.Context, args []string) {
 		fatal(err)
 	}
 	defer app.Close()
+	app.CleanupStaleUpdates()
 
-	fmt.Println("正在联网检查最新版本（仅在本次手动调用时产生外联）...")
-	info, err := app.CheckForUpdate(ctx, *apiURL)
+	fmt.Println("正在检查 GitHub Releases 最新版本...")
+	info, err := app.CheckForUpdateCLI(ctx, *apiURL)
 	if err != nil {
 		fatal(err)
 	}
 	fmt.Printf("当前版本: %s\n最新版本: %s\n", info.CurrentVersion, info.LatestVersion)
-	if info.HasUpdate {
-		fmt.Printf("发现新版本！下载地址: %s\n", info.DownloadURL)
-		if info.ReleaseNotes != "" {
-			fmt.Printf("更新说明:\n%s\n", info.ReleaseNotes)
-		}
-	} else {
+	if !info.HasUpdate {
 		fmt.Println("当前已是最新版本。")
+		return
 	}
+	fmt.Printf("发现新版本！发布页: %s\n", info.DownloadURL)
+	if info.MatchedAsset != nil {
+		fmt.Printf("匹配升级包: %s (%.2f MB)\n", info.MatchedAsset.Name, float64(info.MatchedAsset.Size)/(1024*1024))
+	}
+	if info.ReleaseNotes != "" {
+		fmt.Printf("更新说明:\n%s\n", info.ReleaseNotes)
+	}
+	if !*apply {
+		fmt.Println("提示：运行 `synack update` 可自动拉取校验并完成干净升级。")
+		return
+	}
+	fmt.Println("正在下载升级包并校验 SHA-256 ...")
+	res, err := app.DownloadAndApplyUpdate(ctx, info, true, func(dl, total int64) {
+		if total > 0 {
+			fmt.Printf("\r下载进度: %.1f%% (%d / %d B)", float64(dl)*100/float64(total), dl, total)
+		}
+	})
+	fmt.Println()
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Println(res.ActionHint)
 }
 
 func runBrowserShare(ctx context.Context, args []string) {

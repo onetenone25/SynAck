@@ -26,6 +26,7 @@ import (
 	"synack/internal/manifest"
 	"synack/internal/service"
 	"synack/internal/transfer"
+	"synack/internal/updater"
 	"synack/internal/webdrop"
 )
 
@@ -153,6 +154,22 @@ func RunWithOptions(svc *service.App, opts RunOptions) error {
 		runtime.GC()
 		debug.FreeOSMemory()
 	}()
+
+	// Clean auto-check for updates from GitHub Releases on startup when enabled.
+	if svc.Config.AutoCheckUpdate && opts.MemProbeAfter == 0 && os.Getenv("SYNACK_DISABLE_AUTO_UPDATE") == "" {
+		go func() {
+			time.Sleep(3 * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			info, err := g.svc.CheckForUpdate(ctx, "")
+			if err != nil || !info.HasUpdate {
+				return
+			}
+			fyne.Do(func() {
+				g.promptUpdateDialog(info)
+			})
+		}()
+	}
 
 	if opts.MemProbeAfter > 0 {
 		go func() {
@@ -345,6 +362,111 @@ func (g *GUI) showError(err error) {
 		return
 	}
 	dialog.ShowError(err, g.win)
+}
+
+func (g *GUI) promptUpdateDialog(info updater.ReleaseInfo) {
+	var body strings.Builder
+	body.WriteString(fmt.Sprintf("当前版本：%s\n最新版本：%s\n", info.CurrentVersion, info.LatestVersion))
+	if info.MatchedAsset != nil {
+		body.WriteString(fmt.Sprintf("升级包：%s (%s)\n", info.MatchedAsset.Name, formatSize(info.MatchedAsset.Size)))
+	}
+	if notes := strings.TrimSpace(info.ReleaseNotes); notes != "" {
+		if len(notes) > 400 {
+			notes = notes[:400] + "..."
+		}
+		body.WriteString("\n更新说明：\n" + notes + "\n")
+	}
+	body.WriteString("\n更新前会自动校验 SHA-256，完成后自动清理临时文件。")
+
+	if info.MatchedAsset != nil && info.ChecksumsURL != "" {
+		d := dialog.NewConfirm("发现新版本 "+info.LatestVersion, body.String(), func(ok bool) {
+			if ok {
+				g.performCleanUpdate(info)
+			}
+		}, g.win)
+		d.SetConfirmText("立即下载并更新")
+		d.SetDismissText("稍后再说")
+		d.Show()
+		return
+	}
+
+	body.WriteString("\n下载页：" + info.DownloadURL)
+	lbl := widget.NewLabel(body.String())
+	lbl.Wrapping = fyne.TextWrapWord
+	dialog.NewCustom("发现新版本 "+info.LatestVersion, "关闭", container.NewVScroll(lbl), g.win).Show()
+}
+
+func (g *GUI) performCleanUpdate(info updater.ReleaseInfo) {
+	g.statusLabel.SetText("正在从 GitHub 下载更新 " + info.LatestVersion + " ...")
+	g.progressBar.Show()
+	g.progressText.Show()
+	g.progressBar.SetValue(0)
+	g.progressText.SetText("准备下载并校验 SHA-256 ...")
+
+	go func() {
+		res, err := g.svc.DownloadAndApplyUpdate(context.Background(), info, false, func(dl, total int64) {
+			fyne.Do(func() {
+				if total > 0 {
+					ratio := float64(dl) / float64(total)
+					if ratio > 1 {
+						ratio = 1
+					}
+					g.progressBar.SetValue(ratio)
+					g.progressText.SetText(fmt.Sprintf("正在下载更新 %s  %.1f%% (%s / %s)",
+						info.LatestVersion, ratio*100, formatSize(dl), formatSize(total)))
+				} else {
+					g.progressText.SetText(fmt.Sprintf("正在下载更新 %s (%s)", info.LatestVersion, formatSize(dl)))
+				}
+			})
+		})
+		if err != nil {
+			fyne.Do(func() {
+				g.progressBar.Hide()
+				g.progressText.Hide()
+				g.statusLabel.SetText("更新失败")
+				g.showError(err)
+			})
+			return
+		}
+
+		// Android: export verified APK into public Download/SynAck (cleaning private temp)
+		// and launch Android's native Package Installer.
+		if runtime.GOOS == "android" && res.FilePath != "" {
+			disp, uri, expErr := androidExportReceivedFile(res.FilePath, info.MatchedAsset.Name)
+			fyne.Do(func() {
+				g.progressBar.Hide()
+				g.progressText.Hide()
+				if expErr != nil {
+					g.showError(expErr)
+					return
+				}
+				if uri != "" {
+					if openErr := androidOpenContentURI(uri, info.MatchedAsset.Name); openErr != nil {
+						dialog.ShowInformation("更新包已下载并校验通过",
+							fmt.Sprintf("已保存到：%s\n请点开文件管理器安装更新（%v）。", disp, openErr), g.win)
+						return
+					}
+					g.statusLabel.SetText("已拉起系统安装器，请确认安装 " + info.LatestVersion)
+					return
+				}
+				dialog.ShowInformation("更新包已下载并校验通过", "请打开安装：\n"+disp, g.win)
+			})
+			return
+		}
+
+		fyne.Do(func() {
+			g.progressBar.SetValue(1)
+			g.statusLabel.SetText(res.ActionHint)
+			if res.NeedRestart && res.Launched {
+				g.fapp.Quit()
+				return
+			}
+			dialog.ShowInformation("更新已就绪", res.ActionHint, g.win)
+			if res.NeedRestart {
+				g.fapp.Quit()
+			}
+		})
+	}()
 }
 
 func (g *GUI) stopReceiving() {

@@ -7,7 +7,7 @@
   Go toolchain (e.g. Go 1.20.x or go-win7) when building Win7 release artifacts.
 #>
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.1.1",
     [string]$GoExe = "$env:USERPROFILE\tools\go\bin\go.exe",
     [switch]$WithGUI
 )

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"path/filepath"
 	"time"
 
 	"synack/internal/diag"
@@ -30,9 +31,58 @@ func (a *App) MarkRepro(note string) {
 	}
 }
 
-// CheckForUpdate queries GitHub Releases ONLY when explicitly called by the user (Section 13).
+// UpdateStagingDir returns the isolated directory used for verifying update packages.
+func (a *App) UpdateStagingDir() string {
+	return filepath.Join(a.Paths.ConfigDir, "updates")
+}
+
+// CleanupStaleUpdates removes leftover .old binaries and staging files from a
+// completed self-update so no temporary residue remains on disk.
+func (a *App) CleanupStaleUpdates() {
+	updater.CleanupStaleUpdateFiles(a.UpdateStagingDir())
+}
+
+// CheckForUpdate queries GitHub Releases and selects the matching package for
+// the current platform and installation mode (portable vs installed).
 func (a *App) CheckForUpdate(ctx context.Context, customAPIURL string) (updater.ReleaseInfo, error) {
-	return updater.CheckForUpdate(ctx, customAPIURL)
+	return updater.CheckForUpdateForTarget(ctx, customAPIURL, updater.CurrentTarget(a.Paths.Portable, false))
+}
+
+// CheckForUpdateCLI queries GitHub Releases for the standalone CLI binary.
+func (a *App) CheckForUpdateCLI(ctx context.Context, customAPIURL string) (updater.ReleaseInfo, error) {
+	return updater.CheckForUpdateForTarget(ctx, customAPIURL, updater.CurrentTarget(a.Paths.Portable, true))
+}
+
+// DownloadAndApplyUpdate downloads info.MatchedAsset from GitHub Releases,
+// verifies its SHA-256 against SHA256SUMS.txt, and applies a clean update.
+func (a *App) DownloadAndApplyUpdate(ctx context.Context, info updater.ReleaseInfo, isCLI bool, onProgress func(downloaded, total int64)) (updater.ApplyResult, error) {
+	spec := updater.CurrentTarget(a.Paths.Portable, isCLI)
+	verifiedPath, err := updater.DownloadAndVerify(ctx, info, a.UpdateStagingDir(), onProgress)
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Error("service", err, "download/verify update failed", map[string]any{
+				"target_version": info.LatestVersion,
+			})
+		}
+		return updater.ApplyResult{}, err
+	}
+	res, err := updater.ApplyUpdate(verifiedPath, spec)
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Error("service", err, "apply update failed", map[string]any{
+				"target_version": info.LatestVersion,
+			})
+		}
+		return updater.ApplyResult{}, err
+	}
+	if a.Logger != nil {
+		a.Logger.Info("service", "update applied cleanly", map[string]any{
+			"target_version": info.LatestVersion,
+			"need_restart":   res.NeedRestart,
+			"launched":       res.Launched,
+		})
+	}
+	return res, nil
 }
 
 // StartBrowserShare starts the optional browser-receive HTTP server for filePath (Section 4).

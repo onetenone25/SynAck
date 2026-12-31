@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.0)'
+        description: 'Release version (e.g. 0.1.1)'
         required: true
-        default: '0.1.0'
+        default: '0.1.1'
 
 permissions:
   contents: write
@@ -47,13 +47,20 @@ jobs:
           $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "1"
           go build -trimpath -tags no_emoji -ldflags "-s -w -H=windowsgui" -o "dist\synack-$v-windows-amd64.exe" ./cmd/synack-gui
 
-          # Portable zip
+          # Portable zip (strictly clean release files only, never user data/)
           $portDir = "dist\synack-$v-windows-amd64-portable"
           mkdir -Force $portDir | Out-Null
           Copy-Item "dist\synack-$v-windows-amd64.exe" "$portDir\synack.exe"
           New-Item -ItemType File -Force -Path "$portDir\portable.flag" | Out-Null
           Copy-Item LICENSE, README.md, THIRD-PARTY-NOTICES.md $portDir
-          Compress-Archive -Path "$portDir\*" -DestinationPath "dist\synack-$v-windows-amd64-portable.zip" -Force
+          $cleanFiles = @(
+            "$portDir\synack.exe",
+            "$portDir\portable.flag",
+            "$portDir\LICENSE",
+            "$portDir\README.md",
+            "$portDir\THIRD-PARTY-NOTICES.md"
+          )
+          Compress-Archive -Path $cleanFiles -DestinationPath "dist\synack-$v-windows-amd64-portable.zip" -Force
 
           # Inno Setup Installer (preinstalled on windows-latest)
           iscc "/DAppVersion=$v" "/DArch=amd64" "/DBinaryPath=..\dist\synack-$v-windows-amd64.exe" scripts\synack-installer.iss
@@ -77,7 +84,7 @@ jobs:
       - name: Install Linux GUI & packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev rpm fuse libfuse2
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev rpm dpkg-dev
           wget -q -O /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
           sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
@@ -93,6 +100,7 @@ jobs:
         run: |
           chmod +x scripts/build-linux-packages.sh
           ./scripts/build-linux-packages.sh "${{ steps.ver.outputs.version }}"
+          ls -lh dist/*.deb dist/*.rpm dist/*.AppImage
 
       - uses: actions/upload-artifact@v4
         with:
@@ -140,8 +148,10 @@ jobs:
           keytool -genkeypair -keystore /tmp/synack.jks -storepass synack010 -keypass synack010 \
             -alias synack -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=SynAck, OU=OpenSource, O=SynAck, L=Local, ST=Local, C=CN"
+          RAW_APK="cmd/synack-gui/SynAck.apk"
+          if [ ! -f "$RAW_APK" ]; then RAW_APK="SynAck.apk"; fi
           BT_DIR="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -n 1)"
-          "$BT_DIR/zipalign" -f -p 4 cmd/synack-gui/SynAck.apk /tmp/synack-aligned.apk
+          "$BT_DIR/zipalign" -f -p 4 "$RAW_APK" /tmp/synack-aligned.apk
           "$BT_DIR/apksigner" sign --ks /tmp/synack.jks --ks-key-alias synack \
             --ks-pass pass:synack010 --key-pass pass:synack010 \
             --out "dist/synack-${{ steps.ver.outputs.version }}-android-universal.apk" \

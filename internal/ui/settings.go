@@ -61,6 +61,9 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 	sanitizeLogCheck := widget.NewCheck(g.t("settings.sanitize_logs"), nil)
 	sanitizeLogCheck.SetChecked(cfg.SanitizeLogs)
 
+	autoUpdateCheck := widget.NewCheck(g.t("settings.auto_update"), nil)
+	autoUpdateCheck.SetChecked(cfg.AutoCheckUpdate)
+
 	langSelect := widget.NewSelect([]string{"中文 (zh)", "English (en)"}, nil)
 	if g.lang == i18n.LangEN {
 		langSelect.SetSelected("English (en)")
@@ -87,6 +90,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 		updated.EncryptFilename = encryptNameCheck.Checked
 		updated.BrowserReceive = browserRecvCheck.Checked
 		updated.SanitizeLogs = sanitizeLogCheck.Checked
+		updated.AutoCheckUpdate = autoUpdateCheck.Checked
 		if strings.Contains(langSelect.Selected, "(en)") {
 			updated.Language = "en"
 			g.lang = i18n.LangEN
@@ -169,9 +173,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 					return
 				}
 				if info.HasUpdate {
-					dialog.ShowInformation("发现新版本 "+info.LatestVersion,
-						fmt.Sprintf("当前: %s\n最新: %s\n下载页: %s", info.CurrentVersion, info.LatestVersion, info.DownloadURL),
-						g.win)
+					g.promptUpdateDialog(info)
 				} else {
 					dialog.ShowInformation("检查更新", fmt.Sprintf("当前已是最新版本 (%s)。", info.CurrentVersion), g.win)
 				}
@@ -205,6 +207,7 @@ func (g *GUI) buildSettingsTab() fyne.CanvasObject {
 			encryptNameCheck,
 			browserRecvCheck,
 			sanitizeLogCheck,
+			autoUpdateCheck,
 			saveBtn,
 		)),
 		widget.NewCard("浏览器接收备选入口", "免安装直接用浏览器下载单个文件", container.NewVBox(
