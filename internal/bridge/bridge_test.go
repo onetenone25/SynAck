@@ -3,9 +3,11 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"testing"
 	"time"
 
+	"synack/internal/discovery"
 	"synack/internal/handshake"
 	"synack/internal/manifest"
 )
@@ -113,5 +115,27 @@ func TestBridgeVerifyAndOfferPrompts(t *testing.T) {
 	b.Handle(`{"cmd":"respond_offer","args":{"request_id":"` + reqID2 + `","accepted":false}}`)
 	if got := <-offerResCh; got {
 		t.Fatalf("expected offer accepted=false, got true")
+	}
+}
+
+func TestSerializePeersIncludesValidTCPPortAndAddr(t *testing.T) {
+	peers := []discovery.Peer{
+		{
+			DeviceID:   "dev-1",
+			DeviceName: "NX721J",
+			PubKeyFP:   "8be07b1a",
+			IP:         net.ParseIP("192.168.1.4"),
+			TCPPort:    49152,
+		},
+	}
+	dtos := serializePeers(peers)
+	if len(dtos) != 1 {
+		t.Fatalf("expected 1 peer dto, got %d", len(dtos))
+	}
+	if dtos[0].TCPPort != 49152 || dtos[0].Addr != "192.168.1.4:49152" {
+		t.Fatalf("unexpected peer dto: %+v", dtos[0])
+	}
+	if !isDirectHostPort(dtos[0].Addr) {
+		t.Fatalf("expected %q to be recognized as direct host:port", dtos[0].Addr)
 	}
 }

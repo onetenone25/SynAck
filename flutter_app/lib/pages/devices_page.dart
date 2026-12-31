@@ -449,11 +449,12 @@ class _DevicesPageState extends State<DevicesPage> {
             else
               Column(
                 children: ctrl.nearbyPeers.map((p) {
-                  final name = (p['DeviceName'] ?? p['device_name'] ?? 'Unknown').toString();
-                  final fp = (p['PubKeyFP'] ?? p['pub_key_fp'] ?? '').toString();
-                  final ip = (p['IP'] ?? p['ip'] ?? '').toString();
-                  final port = (p['Port'] ?? p['port'] ?? 0).toString();
-                  final addr = '$ip:$port';
+                  final name = (p['device_name'] ?? p['DeviceName'] ?? 'Unknown').toString();
+                  final fp = (p['pub_key_fp'] ?? p['PubKeyFP'] ?? '').toString();
+                  final ip = (p['ip'] ?? p['IP'] ?? '').toString();
+                  final port = (p['tcp_port'] ?? p['TCPPort'] ?? p['port'] ?? p['Port'] ?? 0).toString();
+                  final rawAddr = (p['addr'] ?? p['Addr'] ?? '').toString();
+                  final addr = rawAddr.isNotEmpty ? rawAddr : '$ip:$port';
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
                     padding: const EdgeInsets.all(12),

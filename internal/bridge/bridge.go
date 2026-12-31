@@ -10,12 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"synack/internal/discovery"
 	"synack/internal/handshake"
 	"synack/internal/logx"
 	"synack/internal/manifest"
@@ -70,9 +74,19 @@ type Bridge struct {
 
 // New initializes service.App and starts forwarding its unified event stream.
 func New(dataDir string) (*Bridge, error) {
+	if runtime.GOOS == "android" && strings.TrimSpace(dataDir) != "" && strings.TrimSpace(os.Getenv("FILESDIR")) == "" {
+		// Flutter passes "<appSupportDir>/synack"; populate FILESDIR so DefaultDownloadDir()
+		// resolves to a real writable sandbox directory instead of read-only rootfs.
+		_ = os.Setenv("FILESDIR", filepath.Dir(dataDir))
+	}
 	app, err := service.NewApp(dataDir)
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS == "android" && (app.Config.SaveDir == "" || app.Config.SaveDir == "SynAckDownloads") {
+		updated := app.Config
+		updated.SaveDir = platform.DefaultDownloadDir()
+		_ = app.SaveConfig(updated)
 	}
 
 	b := &Bridge{
@@ -162,7 +176,7 @@ func (b *Bridge) forwardEvents(evCh <-chan service.Event) {
 			})
 		case service.EventPeerList:
 			b.pushEvent("peer_list", map[string]any{
-				"peers": ev.Peers,
+				"peers": serializePeers(ev.Peers),
 			})
 		case service.EventError:
 			b.pushEvent("error", errorDetails(ev.Err, ev.Message))
@@ -394,7 +408,7 @@ func (b *Bridge) cmdScanLAN(raw json.RawMessage) string {
 			return
 		}
 		b.pushEvent("peer_list", map[string]any{
-			"peers": peers,
+			"peers": serializePeers(peers),
 			"done":  true,
 		})
 	}()
@@ -719,4 +733,34 @@ func encodeErr(err error) string {
 	}
 	raw, _ := json.Marshal(env)
 	return string(raw)
+}
+
+type peerDTO struct {
+	DeviceID        string `json:"device_id"`
+	DeviceName      string `json:"device_name"`
+	PubKeyFP        string `json:"pub_key_fp"`
+	ProtocolVersion string `json:"protocol_version"`
+	IP              string `json:"ip"`
+	TCPPort         int    `json:"tcp_port"`
+	Addr            string `json:"addr"`
+}
+
+func serializePeers(peers []discovery.Peer) []peerDTO {
+	out := make([]peerDTO, 0, len(peers))
+	for _, p := range peers {
+		ipStr := ""
+		if p.IP != nil {
+			ipStr = p.IP.String()
+		}
+		out = append(out, peerDTO{
+			DeviceID:        p.DeviceID,
+			DeviceName:      p.DeviceName,
+			PubKeyFP:        p.PubKeyFP,
+			ProtocolVersion: p.ProtocolVersion,
+			IP:              ipStr,
+			TCPPort:         p.TCPPort,
+			Addr:            p.Addr(),
+		})
+	}
+	return out
 }
