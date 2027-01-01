@@ -29,6 +29,7 @@ AppSupportURL=https://github.com/onetenone25/SynAck/issues
 DefaultDirName={autopf}\SynAck
 DefaultGroupName=握手 SynAck
 LicenseFile=..\LICENSE
+SetupIconFile=..\flutter_app\windows\runner\resources\app_icon.ico
 OutputDir=..\dist
 OutputBaseFilename=synack-{#AppVersion}-windows-{#Arch}-setup
 Compression=lzma2/ultra64

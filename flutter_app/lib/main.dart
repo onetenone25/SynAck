@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 
 import 'core/app_controller.dart';
@@ -66,10 +69,17 @@ class _SynAckShell extends StatefulWidget {
 
 class _SynAckShellState extends State<_SynAckShell> {
   int _tabIndex = 0;
+  bool _dragging = false;
 
   @override
   void initState() {
     super.initState();
+    widget.ctrl.onPendingFilesArrived = () {
+      if (!mounted) return;
+      if (_tabIndex != 0) {
+        setState(() => _tabIndex = 0);
+      }
+    };
     widget.ctrl.onVerifyPrompt = (prompt) async {
       if (!mounted) return;
       final accepted = await showVerifyDialog(context, prompt, widget.s);
@@ -140,8 +150,9 @@ class _SynAckShellState extends State<_SynAckShell> {
       _ => SettingsPage(ctrl: ctrl, s: s),
     };
 
+    Widget scaffold;
     if (isDesktop) {
-      return Scaffold(
+      scaffold = Scaffold(
         body: Row(
           children: [
             _buildDesktopSidebar(context, ctrl, s),
@@ -159,46 +170,117 @@ class _SynAckShellState extends State<_SynAckShell> {
           ],
         ),
       );
-    }
-
-    return Scaffold(
-      appBar: _buildMobileAppBar(context, ctrl, s),
-      body: Column(
-        children: [
-          if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
-          Expanded(child: page),
-        ],
-      ),
-      bottomNavigationBar: Container(
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: context.palette.outlineVariant)),
-        ),
-        child: NavigationBar(
-          selectedIndex: _tabIndex,
-          onDestinationSelected: (i) {
-            setState(() => _tabIndex = i);
-            if (i == 0 || i == 1) ctrl.refreshAll();
-          },
-          destinations: [
-            NavigationDestination(
-              icon: const Icon(Icons.devices_outlined),
-              selectedIcon: const Icon(Icons.devices_rounded),
-              label: s.t('tab.devices'),
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.swap_horiz_rounded),
-              selectedIcon: const Icon(Icons.swap_horiz_rounded),
-              label: s.t('tab.files'),
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.settings_outlined),
-              selectedIcon: const Icon(Icons.settings_rounded),
-              label: s.t('tab.settings'),
-            ),
+    } else {
+      scaffold = Scaffold(
+        appBar: _buildMobileAppBar(context, ctrl, s),
+        body: Column(
+          children: [
+            if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
+            Expanded(child: page),
           ],
         ),
-      ),
-    );
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: context.palette.outlineVariant)),
+          ),
+          child: NavigationBar(
+            selectedIndex: _tabIndex,
+            onDestinationSelected: (i) {
+              setState(() => _tabIndex = i);
+              if (i == 0 || i == 1) ctrl.refreshAll();
+            },
+            destinations: [
+              NavigationDestination(
+                icon: const Icon(Icons.devices_outlined),
+                selectedIcon: const Icon(Icons.devices_rounded),
+                label: s.t('tab.devices'),
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.swap_horiz_rounded),
+                selectedIcon: const Icon(Icons.swap_horiz_rounded),
+                label: s.t('tab.files'),
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.settings_outlined),
+                selectedIcon: const Icon(Icons.settings_rounded),
+                label: s.t('tab.settings'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      return DropTarget(
+        onDragEntered: (_) {
+          if (mounted) setState(() => _dragging = true);
+        },
+        onDragExited: (_) {
+          if (mounted) setState(() => _dragging = false);
+        },
+        onDragDone: (details) {
+          if (mounted) setState(() => _dragging = false);
+          final paths = details.files.map((f) => f.path).where((p) => p.isNotEmpty).toList();
+          if (paths.isNotEmpty) {
+            ctrl.enqueuePendingFiles(paths, source: 'drop');
+          }
+        },
+        child: Stack(
+          children: [
+            scaffold,
+            if (_dragging)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: Container(
+                    color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.86),
+                    padding: const EdgeInsets.all(24),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: Theme.of(context).colorScheme.primary,
+                          width: 2,
+                        ),
+                      ),
+                      child: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.file_upload_outlined,
+                              size: 40,
+                              color: Theme.of(context).colorScheme.primary,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              s.t('drop.overlay_title'),
+                              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              ctrl.pairedSession != null
+                                  ? '松开后可一键发送给 ${ctrl.pairedSession!.peerName}'
+                                  : s.t('drop.overlay_sub'),
+                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                    color: context.palette.onSurfaceVariant,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
+    return scaffold;
   }
 
   Widget _buildDesktopSidebar(BuildContext context, AppController ctrl, S s) {

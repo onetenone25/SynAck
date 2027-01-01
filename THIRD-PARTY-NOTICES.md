@@ -12,6 +12,7 @@ All third-party dependencies listed below use GPL-3.0-compatible permissive lice
 | Flutter SDK & Dart SDK | BSD-3-Clause | Cross-platform desktop & mobile UI shell (v0.2.0+) |
 | `ffi` (Dart) | BSD-3-Clause | C-ABI FFI bindings between Flutter UI and Go core |
 | `file_picker` (Flutter) | MIT | Native OS file and folder selection dialogs |
+| `desktop_drop` (Flutter) | MIT | Desktop drag-and-drop file/folder sending on Windows & Linux |
 | `path_provider` (Flutter) | BSD-3-Clause | Platform-specific application data paths |
 | `qr_flutter` (Flutter) | BSD-3-Clause | Local QR code rendering for Remote Connect Codes |
 | `fyne.io/fyne/v2` | BSD-3-Clause | Legacy / Linux GUI toolkit (`cmd/synack-gui`) |

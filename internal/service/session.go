@@ -186,72 +186,34 @@ func (a *App) ConnectPersistentWithCode(ctx context.Context, codeText string, sc
 		"bypass_stun":     scfg.BypassSTUN,
 	})
 
-	canPunch := a.Config.EnableRendezvous && !scfg.BypassRendezvous
-	dialReq := netconnect.DialRequest{
-		Candidates:          candidates,
-		STUNServers:         selectSTUNServers(scfg.STUNServers, a.Config.STUNServers),
-		STUNLocalPort:       0,
-		BypassSTUN:          scfg.BypassSTUN,
-		Timeout:             handshake.DefaultConnectTimeout,
-		OffSubnetLANTimeout: 1200 * time.Millisecond,
-		OnTierAttempt: func(tier netconnect.Tier, count int) {
-			a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
-		},
-		Logger: a.Logger,
-	}
-	if canPunch {
-		dialReq.TierTimeouts = map[netconnect.Tier]time.Duration{
-			netconnect.TierIPv6Direct: 5 * time.Second,
-			netconnect.TierSTUN:       2500 * time.Millisecond,
-		}
-	}
-
-	dialRes, err := netconnect.DialWithLadder(ctx, dialReq)
-	var (
-		rawConn      net.Conn
-		dialAddr     string
-		dialDuration time.Duration
-		tierLabel    string
-		punchTunnel  *holepunch.Tunnel
+	dialOut, err := a.dialCodeWithSmartPunch(
+		ctx,
+		code,
+		candidates,
+		scfg.BypassSTUN,
+		scfg.STUNServers,
+		scfg.BypassRendezvous,
+		scfg.RendezvousServers,
+		scfg.AllowLoopbackPunch,
 	)
-	if err == nil {
-		rawConn = dialRes.Conn
-		dialAddr = dialRes.Addr
-		dialDuration = dialRes.DialDuration
-		tierLabel = dialRes.Tier.String()
-	} else if ctx.Err() == nil && canPunch {
-		a.Logger.Info("service", "direct persistent dial failed; attempting E2EE UDP/QUIC hole punch", map[string]any{
-			"direct_error": err.Error(),
-		})
-		tun, st, label, perr := a.dialViaHolePunch(ctx, code, scfg.BypassSTUN, scfg.STUNServers, scfg.RendezvousServers, scfg.AllowLoopbackPunch)
-		if perr != nil {
-			a.setState(StateFailed, perr.Error())
-			a.setState(StateIdle, "返回空闲")
-			return nil, perr
-		}
-		punchTunnel = tun
-		rawConn = st
-		dialAddr = formatTunnelRemoteAddr(tun)
-		dialDuration = 50 * time.Millisecond
-		tierLabel = label
-	} else {
+	if err != nil {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
 		return nil, err
 	}
 
-	hs, err := a.handshakeConnectorWithCaps(ctx, rawConn, dialAddr, dialDuration, false, sessionCapabilities, verifyFn)
+	hs, err := a.handshakeConnectorWithCaps(ctx, dialOut.rawConn, dialOut.dialAddr, dialOut.dialDuration, false, sessionCapabilities, verifyFn)
 	if err != nil {
-		if punchTunnel != nil {
-			_ = punchTunnel.Close()
+		if dialOut.punchTunnel != nil {
+			_ = dialOut.punchTunnel.Close()
 		}
 		return nil, err
 	}
 
 	if !bytes.Equal(hs.PeerPublicKey, code.PublicKey) {
 		_ = hs.Channel.Close()
-		if punchTunnel != nil {
-			_ = punchTunnel.Close()
+		if dialOut.punchTunnel != nil {
+			_ = dialOut.punchTunnel.Close()
 		}
 		pinErr := logx.NewError(
 			logx.ErrSignatureInvalid,
@@ -268,7 +230,7 @@ func (a *App) ConnectPersistentWithCode(ctx context.Context, codeText string, sc
 		return nil, pinErr
 	}
 
-	return a.startConnectorSessionWithTunnel(hs, dialAddr, false, tierLabel, scfg, punchTunnel)
+	return a.startConnectorSessionWithTunnel(hs, dialOut.dialAddr, false, dialOut.tierLabel, scfg, dialOut.punchTunnel)
 }
 
 func (a *App) handshakeConnectorWithCaps(

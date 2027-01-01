@@ -18,7 +18,6 @@ import (
 var DefaultServers = []string{
 	"broker.emqx.io:8883",
 	"test.mosquitto.org:8886",
-	"broker-cn.emqx.io:8883",
 }
 
 // SelectServers returns custom servers if configured, otherwise DefaultServers.

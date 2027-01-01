@@ -14,7 +14,6 @@ import (
 	"synack/internal/connectcode"
 	"synack/internal/crypto"
 	"synack/internal/handshake"
-	"synack/internal/holepunch"
 	"synack/internal/logx"
 	"synack/internal/manifest"
 	"synack/internal/netconnect"
@@ -162,63 +161,28 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 		"path_count":      len(paths),
 	})
 
-	canPunch := a.Config.EnableRendezvous && !scfg.BypassRendezvous
-	dialReq := netconnect.DialRequest{
-		Candidates:          candidates,
-		STUNServers:         selectSTUNServers(scfg.STUNServers, a.Config.STUNServers),
-		STUNLocalPort:       0,
-		BypassSTUN:          scfg.BypassSTUN,
-		Timeout:             handshake.DefaultConnectTimeout,
-		OffSubnetLANTimeout: 1200 * time.Millisecond,
-		OnTierAttempt: func(tier netconnect.Tier, count int) {
-			a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
-		},
-		Logger: a.Logger,
-	}
-	if canPunch {
-		dialReq.TierTimeouts = map[netconnect.Tier]time.Duration{
-			netconnect.TierIPv6Direct: 5 * time.Second,
-			netconnect.TierSTUN:       2500 * time.Millisecond,
-		}
-	}
-
-	dialRes, err := netconnect.DialWithLadder(ctx, dialReq)
-	var (
-		rawConn      net.Conn
-		dialAddr     string
-		dialDuration time.Duration
-		punchTunnel  *holepunch.Tunnel
+	dialOut, err := a.dialCodeWithSmartPunch(
+		ctx,
+		code,
+		candidates,
+		scfg.BypassSTUN,
+		scfg.STUNServers,
+		scfg.BypassRendezvous,
+		scfg.RendezvousServers,
+		scfg.AllowLoopbackPunch,
 	)
-	if err == nil {
-		rawConn = dialRes.Conn
-		dialAddr = dialRes.Addr
-		dialDuration = dialRes.DialDuration
-	} else if ctx.Err() == nil && canPunch {
-		a.Logger.Info("service", "direct connect code dial failed; attempting E2EE UDP/QUIC hole punch", map[string]any{
-			"direct_error": err.Error(),
-		})
-		tun, st, _, perr := a.dialViaHolePunch(ctx, code, scfg.BypassSTUN, scfg.STUNServers, scfg.RendezvousServers, scfg.AllowLoopbackPunch)
-		if perr != nil {
-			a.setState(StateFailed, perr.Error())
-			a.setState(StateIdle, "返回空闲")
-			return manifest.Manifest{}, &dialRes.Report, perr
-		}
-		punchTunnel = tun
-		rawConn = st
-		dialAddr = formatTunnelRemoteAddr(tun)
-		dialDuration = 50 * time.Millisecond
-	} else {
+	if err != nil {
 		a.setState(StateFailed, err.Error())
 		a.setState(StateIdle, "返回空闲")
-		return manifest.Manifest{}, &dialRes.Report, err
+		return manifest.Manifest{}, &dialOut.report, err
 	}
 
-	hs, err := a.handshakeRemote(ctx, rawConn, dialAddr, dialDuration, verifyFn)
+	hs, err := a.handshakeRemote(ctx, dialOut.rawConn, dialOut.dialAddr, dialOut.dialDuration, verifyFn)
 	if err != nil {
-		if punchTunnel != nil {
-			_ = punchTunnel.Close()
+		if dialOut.punchTunnel != nil {
+			_ = dialOut.punchTunnel.Close()
 		}
-		return manifest.Manifest{}, &dialRes.Report, err
+		return manifest.Manifest{}, &dialOut.report, err
 	}
 
 	// Pinning check (Hard Constraint #4 + Section 7.2): the peer's long-term
@@ -227,8 +191,8 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 	// tampered with or points at the wrong device — abort immediately.
 	if !bytes.Equal(hs.PeerPublicKey, code.PublicKey) {
 		_ = hs.Channel.Close()
-		if punchTunnel != nil {
-			_ = punchTunnel.Close()
+		if dialOut.punchTunnel != nil {
+			_ = dialOut.punchTunnel.Close()
 		}
 		pinErr := logx.NewError(
 			logx.ErrSignatureInvalid,
@@ -242,18 +206,18 @@ func (a *App) SendWithConnectCode(ctx context.Context, codeText string, paths []
 		})
 		a.setState(StateFailed, pinErr.Message)
 		a.setState(StateIdle, "返回空闲")
-		return manifest.Manifest{}, &dialRes.Report, pinErr
+		return manifest.Manifest{}, &dialOut.report, pinErr
 	}
 
 	var dialExtra transfer.DialExtraConnFunc
-	if punchTunnel != nil {
-		defer punchTunnel.Close()
-		dialExtra = a.makeDialExtraConnOverTunnel(punchTunnel, hs.SessionSecret)
+	if dialOut.punchTunnel != nil {
+		defer dialOut.punchTunnel.Close()
+		dialExtra = a.makeDialExtraConnOverTunnel(dialOut.punchTunnel, hs.SessionSecret)
 	} else {
-		dialExtra = a.makeDialExtraConn(dialAddr, hs.SessionSecret)
+		dialExtra = a.makeDialExtraConn(dialOut.dialAddr, hs.SessionSecret)
 	}
 	m, err := a.sendPathsOverHandshake(ctx, hs, dialExtra, paths, scfg.Concurrency, scfg.RateLimitBPS, scfg.Controller)
-	return m, &dialRes.Report, err
+	return m, &dialOut.report, err
 }
 
 // STUNCheck performs an explicit user-triggered STUN/NAT diagnostic (never runs

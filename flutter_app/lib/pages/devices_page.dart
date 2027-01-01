@@ -163,9 +163,14 @@ class _DevicesPageState extends State<DevicesPage> {
     final pad = isWide ? 24.0 : 16.0;
 
     final paired = widget.ctrl.pairedSession;
+    final hasPending = widget.ctrl.pendingFiles.isNotEmpty;
     final primaryColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (hasPending) ...[
+          _buildPendingQueueCard(context),
+          const SizedBox(height: 16),
+        ],
         if (paired != null) ...[
           _buildPairedSessionCard(context, paired),
           const SizedBox(height: 16),
@@ -204,6 +209,118 @@ class _DevicesPageState extends State<DevicesPage> {
                 secondaryColumn,
               ],
             ),
+    );
+  }
+
+  Widget _buildPendingQueueCard(BuildContext context) {
+    final ctrl = widget.ctrl;
+    final s = widget.s;
+    final theme = Theme.of(context);
+    final pal = context.palette;
+    final files = ctrl.pendingFiles;
+    final title = ctrl.pendingSource == 'share' ? s.t('pending.title_share') : s.t('pending.title_drop');
+    final previewNames = files
+        .take(3)
+        .map((p) => p.split(RegExp(r'[/\\]')).where((x) => x.isNotEmpty).lastOrNull ?? p)
+        .toList();
+    final extraCount = files.length - previewNames.length;
+    final targetInput = _targetController.text.trim();
+
+    return Card(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.55), width: 1.2),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  ctrl.pendingSource == 'share' ? Icons.share_rounded : Icons.file_present_rounded,
+                  size: 18,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '$title（${files.length} 项）',
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                TextButton(
+                  onPressed: ctrl.sending ? null : ctrl.clearPendingFiles,
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  child: Text(s.t('pending.clear')),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: pal.surfaceLow,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: pal.outlineVariant),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final name in previewNames)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Text(
+                        '• $name',
+                        style: SynAckTheme.mono(context, fontSize: 12.5),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  if (extraCount > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        '…等共 ${files.length} 个文件/文件夹',
+                        style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (ctrl.pairedSession != null)
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: ctrl.sending ? null : ctrl.sendPendingInSession,
+                  icon: const Icon(Icons.send_rounded, size: 17),
+                  label: Text('${s.t('pending.send_now')} ${ctrl.pairedSession!.peerName}'),
+                ),
+              )
+            else ...[
+              if (targetInput.isNotEmpty)
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: ctrl.sending
+                        ? null
+                        : () => ctrl.sendPendingQuick(targetInput, bypassStun: _bypassStun),
+                    icon: const Icon(Icons.bolt_rounded, size: 17),
+                    label: Text(s.t('pending.quick_send')),
+                  ),
+                ),
+              if (targetInput.isNotEmpty) const SizedBox(height: 6),
+              Text(
+                s.t('pending.hint_unpaired'),
+                style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 
@@ -821,7 +938,15 @@ class _DevicesPageState extends State<DevicesPage> {
                         ),
                         const SizedBox(width: 6),
                         OutlinedButton(
-                          onPressed: () => _pickAndSendFile(addr),
+                          onPressed: ctrl.sending
+                              ? null
+                              : () {
+                                  if (ctrl.pendingFiles.isNotEmpty) {
+                                    ctrl.sendPendingQuick(addr, bypassStun: true);
+                                  } else {
+                                    _pickAndSendFile(addr);
+                                  }
+                                },
                           child: Text(s.t('devices.quick_short')),
                         ),
                       ],

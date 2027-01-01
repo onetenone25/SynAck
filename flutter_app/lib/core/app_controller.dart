@@ -31,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.3.5').toString(),
+        appVersion: (m['app_version'] ?? '0.3.6').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
@@ -186,6 +186,11 @@ class AppController extends ChangeNotifier {
   bool isPaused = false;
   String statusMessage = '';
 
+  // Unified pending send queue shared by desktop drag-and-drop and Android Share intent.
+  List<String> pendingFiles = [];
+  String pendingSource = ''; // 'drop' | 'share' | ''
+  bool _sendingPendingBatch = false;
+
   DateTime _lastNotifUpdate = DateTime.fromMillisecondsSinceEpoch(0);
   bool _fgActive = false;
 
@@ -194,6 +199,7 @@ class AppController extends ChangeNotifier {
   void Function(OfferPrompt prompt)? onOfferPrompt;
   void Function(String title, String message, String? suggestion)? onErrorNotice;
   void Function(String message)? onInfoNotice;
+  void Function()? onPendingFilesArrived;
 
   String get language => (config['language'] ?? 'zh').toString();
 
@@ -227,6 +233,17 @@ class AppController extends ChangeNotifier {
       refreshAll();
       initialized = true;
       notifyListeners();
+
+      if (Platform.isAndroid) {
+        await AndroidNative.registerShareListener(
+          onSharedFiles: (paths) {
+            enqueuePendingFiles(paths, source: 'share');
+          },
+          onUnsupportedTextOnly: () {
+            onInfoNotice?.call('握手 SynAck 仅传输文件/媒体，不支持纯文本快传');
+          },
+        );
+      }
     } catch (e) {
       initError = e.toString();
       notifyListeners();
@@ -490,7 +507,12 @@ class AppController extends ChangeNotifier {
       case 'send_done':
         sending = false;
         activeProgress = null;
+        final wasPending = _sendingPendingBatch;
+        _sendingPendingBatch = false;
         if (data['ok'] == true) {
+          if (wasPending) {
+            clearPendingFiles();
+          }
           onInfoNotice?.call((data['message'] ?? '传输完成').toString());
         } else if (data['error'] is Map<String, dynamic>) {
           final err = data['error'] as Map<String, dynamic>;
@@ -680,6 +702,47 @@ class AppController extends ChangeNotifier {
     connectingSession = false;
     notifyListeners();
     _syncForegroundService();
+  }
+
+  void enqueuePendingFiles(List<String> paths, {required String source}) {
+    final cleaned = <String>[];
+    final seen = <String>{...pendingFiles};
+    for (final raw in paths) {
+      final p = raw.trim();
+      if (p.isEmpty || seen.contains(p)) continue;
+      seen.add(p);
+      cleaned.add(p);
+    }
+    if (cleaned.isEmpty) return;
+    pendingFiles = [...pendingFiles, ...cleaned];
+    pendingSource = source;
+    notifyListeners();
+    onPendingFilesArrived?.call();
+    final label = source == 'share' ? '已接收来自系统分享的' : '已加入待发送队列：';
+    onInfoNotice?.call('$label ${cleaned.length} 个文件/文件夹');
+  }
+
+  void clearPendingFiles() {
+    final hadShare = pendingSource == 'share';
+    pendingFiles = [];
+    pendingSource = '';
+    _sendingPendingBatch = false;
+    notifyListeners();
+    if (hadShare && Platform.isAndroid) {
+      AndroidNative.clearSharedInbox();
+    }
+  }
+
+  void sendPendingInSession() {
+    if (pendingFiles.isEmpty || pairedSession == null) return;
+    _sendingPendingBatch = true;
+    sendInSession(List<String>.from(pendingFiles));
+  }
+
+  void sendPendingQuick(String target, {bool bypassStun = false}) {
+    if (pendingFiles.isEmpty || target.trim().isEmpty) return;
+    _sendingPendingBatch = true;
+    sendPaths(target.trim(), List<String>.from(pendingFiles), bypassStun: bypassStun);
   }
 
   void sendInSession(List<String> paths) {

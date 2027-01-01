@@ -8,8 +8,11 @@ import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -25,11 +28,28 @@ class MainActivity : FlutterActivity() {
     }
 
     private var notifPermissionAsked = false
+    private var methodChannel: MethodChannel? = null
+    private var flutterShareReady = false
+    private val shareLock = Any()
+    private val pendingSharedPaths = mutableListOf<String>()
+    private var pendingTextOnlyNotice = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
-            .setMethodCallHandler { call, result ->
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        methodChannel = channel
+        channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "exportToDownloads" -> {
                         val srcPath = call.argument<String>("srcPath") ?: ""
@@ -101,6 +121,37 @@ class MainActivity : FlutterActivity() {
                     "stopForegroundService" -> {
                         sendForegroundIntent(TransferForegroundService.ACTION_STOP, "", "", -1, 100)
                         result.success(true)
+                    }
+
+                    "consumePendingSharedFiles" -> {
+                        val paths: List<String>
+                        val textOnly: Boolean
+                        synchronized(shareLock) {
+                            flutterShareReady = true
+                            paths = pendingSharedPaths.toList()
+                            pendingSharedPaths.clear()
+                            textOnly = pendingTextOnlyNotice
+                            pendingTextOnlyNotice = false
+                        }
+                        result.success(
+                            mapOf(
+                                "paths" to paths,
+                                "textOnly" to textOnly
+                            )
+                        )
+                    }
+
+                    "clearSharedInbox" -> {
+                        Thread {
+                            try {
+                                val inbox = File(cacheDir, "shared_inbox")
+                                if (inbox.exists()) {
+                                    inbox.deleteRecursively()
+                                }
+                            } catch (_: Throwable) {
+                            }
+                            runOnUiThread { result.success(true) }
+                        }.start()
                     }
 
                     else -> result.notImplemented()
@@ -289,5 +340,145 @@ class MainActivity : FlutterActivity() {
         } catch (_: Throwable) {
             // Gracefully ignore Android 12+ background foreground-service start restrictions.
         }
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = LinkedHashSet<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val multi: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (multi != null) uris.addAll(multi)
+        }
+
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val u = clip.getItemAt(i)?.uri
+                if (u != null) uris.add(u)
+            }
+        }
+
+        if (uris.isEmpty()) {
+            val hasText = !intent.getStringExtra(Intent.EXTRA_TEXT).isNullOrBlank()
+            if (hasText) {
+                var pushNow = false
+                synchronized(shareLock) {
+                    if (flutterShareReady && methodChannel != null) {
+                        pushNow = true
+                    } else {
+                        pendingTextOnlyNotice = true
+                    }
+                }
+                if (pushNow) {
+                    runOnUiThread {
+                        methodChannel?.invokeMethod("onSharedTextUnsupported", null)
+                    }
+                }
+            }
+            return
+        }
+
+        val uriList = uris.toList()
+        Thread {
+            val copiedPaths = mutableListOf<String>()
+            val batchDir = File(File(cacheDir, "shared_inbox"), System.currentTimeMillis().toString())
+            batchDir.mkdirs()
+
+            for ((idx, uri) in uriList.withIndex()) {
+                try {
+                    val fileName = resolveSharedFileName(uri, idx)
+                    val dst = uniqueTargetFile(batchDir, fileName)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(dst).use { out ->
+                            val buf = ByteArray(262144)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        }
+                    } ?: continue
+                    if (dst.exists() && dst.isFile) {
+                        copiedPaths.add(dst.absolutePath)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            if (copiedPaths.isEmpty()) return@Thread
+
+            var pushNow = false
+            synchronized(shareLock) {
+                if (flutterShareReady && methodChannel != null) {
+                    pushNow = true
+                } else {
+                    pendingSharedPaths.addAll(copiedPaths)
+                }
+            }
+            if (pushNow) {
+                runOnUiThread {
+                    methodChannel?.invokeMethod("onSharedFiles", mapOf("paths" to copiedPaths))
+                }
+            }
+        }.start()
+    }
+
+    private fun resolveSharedFileName(uri: Uri, index: Int): String {
+        var name: String? = null
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (col >= 0) {
+                        name = cursor.getString(col)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        if (name.isNullOrBlank()) {
+            name = uri.lastPathSegment?.substringAfterLast('/')
+        }
+        var clean = (name ?: "shared_file_${index + 1}")
+            .replace('\\', '_')
+            .replace('/', '_')
+            .replace("..", "_")
+            .trim()
+        if (clean.isEmpty() || clean == "." || clean == "_") {
+            clean = "shared_file_${index + 1}"
+        }
+        if (!clean.contains('.')) {
+            val mime = try {
+                contentResolver.getType(uri)
+            } catch (_: Throwable) {
+                null
+            }
+            val ext = if (!mime.isNullOrBlank()) {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            } else {
+                null
+            }
+            if (!ext.isNullOrBlank()) {
+                clean = "$clean.$ext"
+            }
+        }
+        return clean
     }
 }

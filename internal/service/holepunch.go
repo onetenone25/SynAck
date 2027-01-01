@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"synack/internal/connectcode"
+	"synack/internal/handshake"
 	"synack/internal/holepunch"
 	"synack/internal/logx"
+	"synack/internal/netconnect"
 	"synack/internal/platform"
 	"synack/internal/rendezvous"
 	"synack/internal/transfer"
@@ -350,4 +352,119 @@ func ValidateListenPort(raw string) (int, error) {
 		return 0, logx.NewError(logx.ErrInvalidArgument, "监听端口必须在 1–65535 之间（留空或 0 为自动分配）", "", err)
 	}
 	return p, nil
+}
+
+type smartDialOutcome struct {
+	rawConn      net.Conn
+	dialAddr     string
+	dialDuration time.Duration
+	tierLabel    string
+	punchTunnel  *holepunch.Tunnel
+	report       netconnect.DialReport
+}
+
+// dialCodeWithSmartPunch executes the strict Section 5 connection ladder while
+// avoiding ~9s of futile IPv4 STUN/CGNAT waiting when both peers have global
+// IPv6 and E2EE hole-punching is enabled:
+//  1. Always tries Tier 1 (IPv6 direct) -> Tier 2 (LAN direct) first.
+//  2. If both peers have global IPv6 and rendezvous hole-punching is enabled,
+//     immediately punches IPv6/UDP QUIC before trying slow IPv4 STUN.
+//  3. Falls back to Tier 3 (STUN) -> Tier 4 (Manual) if hole-punching is off,
+//     ineligible, or fails.
+func (a *App) dialCodeWithSmartPunch(
+	ctx context.Context,
+	code *connectcode.Code,
+	candidates []netconnect.Candidate,
+	bypassSTUN bool,
+	stunServers []string,
+	bypassRendezvous bool,
+	rendezvousServers []string,
+	allowLoopbackPunch bool,
+) (smartDialOutcome, error) {
+	canPunch := a.Config.EnableRendezvous && !bypassRendezvous
+	preferPunchBeforeSTUN := canPunch && !allowLoopbackPunch && codeHasGlobalIPv6(code) && platform.InspectIPv6Status().HasGlobalIPv6
+
+	var fastCands, tailCands []netconnect.Candidate
+	if preferPunchBeforeSTUN {
+		for _, c := range candidates {
+			if c.Tier == netconnect.TierIPv6Direct || c.Tier == netconnect.TierLANDirect {
+				fastCands = append(fastCands, c)
+			} else {
+				tailCands = append(tailCands, c)
+			}
+		}
+	} else {
+		fastCands = candidates
+	}
+
+	dialReq := netconnect.DialRequest{
+		Candidates:          fastCands,
+		STUNServers:         selectSTUNServers(stunServers, a.Config.STUNServers),
+		STUNLocalPort:       0,
+		BypassSTUN:          bypassSTUN || preferPunchBeforeSTUN,
+		Timeout:             handshake.DefaultConnectTimeout,
+		OffSubnetLANTimeout: 800 * time.Millisecond,
+		OnTierAttempt: func(tier netconnect.Tier, count int) {
+			a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
+		},
+		Logger: a.Logger,
+	}
+	if canPunch {
+		dialReq.TierTimeouts = map[netconnect.Tier]time.Duration{
+			netconnect.TierIPv6Direct: 3500 * time.Millisecond,
+			netconnect.TierSTUN:       2500 * time.Millisecond,
+		}
+	}
+
+	dialRes, err := netconnect.DialWithLadder(ctx, dialReq)
+	out := smartDialOutcome{report: dialRes.Report}
+	if err == nil {
+		out.rawConn = dialRes.Conn
+		out.dialAddr = dialRes.Addr
+		out.dialDuration = dialRes.DialDuration
+		out.tierLabel = dialRes.Tier.String()
+		return out, nil
+	}
+
+	if ctx.Err() == nil && canPunch {
+		a.Logger.Info("service", "direct dial blocked/timed out; attempting E2EE UDP/QUIC hole punch", map[string]any{
+			"direct_error":             err.Error(),
+			"prefer_punch_before_stun": preferPunchBeforeSTUN,
+		})
+		tun, st, label, perr := a.dialViaHolePunch(ctx, code, bypassSTUN, stunServers, rendezvousServers, allowLoopbackPunch)
+		if perr == nil {
+			out.punchTunnel = tun
+			out.rawConn = st
+			out.dialAddr = formatTunnelRemoteAddr(tun)
+			out.dialDuration = 50 * time.Millisecond
+			out.tierLabel = label
+			return out, nil
+		}
+
+		// If hole-punch failed and we skipped STUN/Manual earlier, still try tailCands as final fallback!
+		if preferPunchBeforeSTUN && len(tailCands) > 0 && ctx.Err() == nil {
+			tailRes, terr := netconnect.DialWithLadder(ctx, netconnect.DialRequest{
+				Candidates:    tailCands,
+				STUNServers:   selectSTUNServers(stunServers, a.Config.STUNServers),
+				STUNLocalPort: 0,
+				BypassSTUN:    bypassSTUN,
+				Timeout:       3 * time.Second,
+				OnTierAttempt: func(tier netconnect.Tier, count int) {
+					a.setState(StateConnected, fmt.Sprintf("正在尝试 %s（%d 个地址）...", tier.String(), count))
+				},
+				Logger: a.Logger,
+			})
+			out.report.Attempts = append(out.report.Attempts, tailRes.Report.Attempts...)
+			if terr == nil {
+				out.rawConn = tailRes.Conn
+				out.dialAddr = tailRes.Addr
+				out.dialDuration = tailRes.DialDuration
+				out.tierLabel = tailRes.Tier.String()
+				return out, nil
+			}
+		}
+		return out, perr
+	}
+
+	return out, err
 }

@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "org.synack" "\0"
-            VALUE "FileDescription", "synack_flutter" "\0"
+            VALUE "CompanyName", "SynAck OpenSource" "\0"
+            VALUE "FileDescription", "SynAck - Cross-Platform Encrypted File Transfer" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "synack_flutter" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 org.synack. All rights reserved." "\0"
-            VALUE "OriginalFilename", "synack_flutter.exe" "\0"
-            VALUE "ProductName", "synack_flutter" "\0"
+            VALUE "InternalName", "synack" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026-2027 SynAck Contributors (GPL-3.0)" "\0"
+            VALUE "OriginalFilename", "synack.exe" "\0"
+            VALUE "ProductName", "SynAck" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

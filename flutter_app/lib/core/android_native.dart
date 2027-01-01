@@ -142,4 +142,56 @@ class AndroidNative {
       await _ch.invokeMethod<void>('stopForegroundService');
     } catch (_) {}
   }
+
+  /// Registers callbacks for incoming Android system Share intents (ACTION_SEND /
+  /// ACTION_SEND_MULTIPLE) and drains any files queued during cold start.
+  static Future<void> registerShareListener({
+    required void Function(List<String> paths) onSharedFiles,
+    required void Function() onUnsupportedTextOnly,
+  }) async {
+    if (!Platform.isAndroid) return;
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedFiles') {
+        final args = call.arguments;
+        if (args is Map && args['paths'] is List) {
+          final paths = (args['paths'] as List)
+              .map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList();
+          if (paths.isNotEmpty) {
+            onSharedFiles(paths);
+          }
+        }
+      } else if (call.method == 'onSharedTextUnsupported') {
+        onUnsupportedTextOnly();
+      }
+    });
+
+    try {
+      final res = await _ch.invokeMapMethod<String, dynamic>('consumePendingSharedFiles');
+      if (res != null) {
+        final rawPaths = res['paths'];
+        if (rawPaths is List) {
+          final paths = rawPaths
+              .map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList();
+          if (paths.isNotEmpty) {
+            onSharedFiles(paths);
+          }
+        }
+        if (res['textOnly'] == true) {
+          onUnsupportedTextOnly();
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Deletes temporary copies under cacheDir/shared_inbox after sending or clearing.
+  static Future<void> clearSharedInbox() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<void>('clearSharedInbox');
+    } catch (_) {}
+  }
 }
