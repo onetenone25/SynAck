@@ -9,8 +9,10 @@ import 'pages/devices_page.dart';
 import 'pages/files_page.dart';
 import 'pages/groups_page.dart';
 import 'pages/settings_page.dart';
+import 'theme/synack_motion.dart';
 import 'theme/synack_theme.dart';
 import 'widgets/security_dialogs.dart';
+import 'widgets/synack_components.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -77,8 +79,6 @@ class _SynAckShellState extends State<_SynAckShell> {
     super.initState();
     widget.ctrl.onPendingFilesArrived = () {
       if (!mounted) return;
-      // Stay on Groups tab if user is already working inside an active group;
-      // otherwise navigate to Devices tab so queued files are immediately actionable.
       if (_tabIndex != 0 && !(_tabIndex == 1 && widget.ctrl.hasActiveGroups)) {
         setState(() => _tabIndex = 0);
       }
@@ -95,33 +95,98 @@ class _SynAckShellState extends State<_SynAckShell> {
     };
     widget.ctrl.onErrorNotice = (title, message, suggestion) {
       if (!mounted) return;
-      showDialog<void>(
+      showSynAckDialog<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(title),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(message),
-                if (suggestion != null && suggestion.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('建议：$suggestion', style: Theme.of(ctx).textTheme.bodySmall),
-                ],
-              ],
+        builder: (ctx) {
+          final theme = Theme.of(ctx);
+          final pal = ctx.palette;
+          return Dialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Padding(
+                padding: const EdgeInsets.all(22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: pal.errorContainer,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Icon(Icons.error_outline_rounded, size: 17, color: theme.colorScheme.error),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            title,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(message, style: theme.textTheme.bodyMedium),
+                            if (suggestion != null && suggestion.isNotEmpty) ...[
+                              const SizedBox(height: 12),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: pal.surfaceLow,
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(color: pal.outlineVariant),
+                                ),
+                                child: Text(
+                                  '建议：$suggestion',
+                                  style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('确定'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          ),
-          actions: [
-            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('确定')),
-          ],
-        ),
+          );
+        },
       );
     };
     widget.ctrl.onInfoNotice = (message) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
     };
+  }
+
+  void _selectTab(int index) {
+    if (_tabIndex == index) return;
+    setState(() => _tabIndex = index);
+    if (index == 0 || index == 1 || index == 2) {
+      widget.ctrl.refreshAll();
+    }
   }
 
   @override
@@ -134,19 +199,73 @@ class _SynAckShellState extends State<_SynAckShell> {
         body: Center(
           child: Padding(
             padding: const EdgeInsets.all(24),
-            child: Text('初始化 SynAck 核心失败：\n${ctrl.initError}'),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: SynAckSheet(
+                borderColor: Theme.of(context).colorScheme.error.withValues(alpha: 0.45),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const SynAckMark(size: 24),
+                        const SizedBox(width: 10),
+                        Text('初始化 SynAck 核心失败', style: Theme.of(context).textTheme.titleMedium),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    SelectableText(
+                      ctrl.initError!,
+                      style: SynAckTheme.mono(context, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       );
     }
 
     if (!ctrl.initialized) {
-      return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
+      return Scaffold(
+        body: Center(
+          child: Semantics(
+            liveRegion: true,
+            label: '正在初始化握手 SynAck 核心',
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SynAckMark(size: 36),
+                const SizedBox(height: 16),
+                if (!SynAckMotion.reduced(context))
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Theme.of(context).colorScheme.primary,
+                      semanticsLabel: '正在初始化',
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                Text(
+                  '正在初始化...',
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: context.palette.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ),
       );
     }
 
-    final isDesktop = MediaQuery.sizeOf(context).width >= 760;
+    final width = MediaQuery.sizeOf(context).width;
+    final isDesktop = width >= 760;
     final page = switch (_tabIndex) {
       0 => DevicesPage(ctrl: ctrl, s: s),
       1 => GroupsPage(ctrl: ctrl, s: s),
@@ -155,25 +274,37 @@ class _SynAckShellState extends State<_SynAckShell> {
     };
     final pendingJoins = ctrl.allPendingGroupJoins;
 
+    final banners = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SynAckAnimatedExpand(
+          visible: pendingJoins.isNotEmpty,
+          child: pendingJoins.isNotEmpty
+              ? _buildWeakJoinGlobalBanner(context, ctrl, s, pendingJoins.first)
+              : const SizedBox.shrink(),
+        ),
+        SynAckAnimatedExpand(
+          visible: ctrl.isConnectingOrActive,
+          child: ctrl.isConnectingOrActive
+              ? _buildLiveActivityBanner(context, ctrl, s)
+              : const SizedBox.shrink(),
+        ),
+      ],
+    );
+
     Widget scaffold;
     if (isDesktop) {
       scaffold = Scaffold(
-        body: Row(
+        body: Column(
           children: [
-            _buildDesktopSidebar(context, ctrl, s),
-            VerticalDivider(width: 1, thickness: 1, color: context.palette.outlineVariant),
+            _buildDesktopArchitecturalHeader(context, ctrl, s, width, pendingJoins.length),
+            Divider(height: 1, thickness: 1, color: context.palette.outlineVariant),
+            banners,
             Expanded(
-              child: Column(
-                children: [
-                  _buildDesktopTopBar(context, ctrl, s),
-                  Divider(height: 1, thickness: 1, color: context.palette.outlineVariant),
-                  if (pendingJoins.isNotEmpty)
-                    _buildWeakJoinGlobalBanner(context, ctrl, s, pendingJoins.first),
-                  if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
-                  Expanded(child: page),
-                ],
-              ),
+              child: SynAckPageSwitcher(tabKey: _tabIndex, child: page),
             ),
+            Divider(height: 1, thickness: 1, color: context.palette.outlineVariant),
+            _buildDesktopTelemetryFooter(context, ctrl, s),
           ],
         ),
       );
@@ -182,53 +313,41 @@ class _SynAckShellState extends State<_SynAckShell> {
         appBar: _buildMobileAppBar(context, ctrl, s),
         body: Column(
           children: [
-            if (pendingJoins.isNotEmpty)
-              _buildWeakJoinGlobalBanner(context, ctrl, s, pendingJoins.first),
-            if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
-            Expanded(child: page),
+            banners,
+            Expanded(
+              child: SynAckPageSwitcher(tabKey: _tabIndex, child: page),
+            ),
           ],
         ),
-        bottomNavigationBar: Container(
-          decoration: BoxDecoration(
-            border: Border(top: BorderSide(color: context.palette.outlineVariant)),
-          ),
-          child: NavigationBar(
-            selectedIndex: _tabIndex,
-            onDestinationSelected: (i) {
-              setState(() => _tabIndex = i);
-              if (i == 0 || i == 1 || i == 2) ctrl.refreshAll();
-            },
-            destinations: [
-              NavigationDestination(
-                icon: const Icon(Icons.devices_outlined),
-                selectedIcon: const Icon(Icons.devices_rounded),
-                label: s.t('tab.devices'),
-              ),
-              NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: pendingJoins.isNotEmpty,
-                  label: Text('${pendingJoins.length}'),
-                  child: const Icon(Icons.hub_outlined),
-                ),
-                selectedIcon: Badge(
-                  isLabelVisible: pendingJoins.isNotEmpty,
-                  label: Text('${pendingJoins.length}'),
-                  child: const Icon(Icons.hub_rounded),
-                ),
-                label: s.t('tab.groups'),
-              ),
-              NavigationDestination(
-                icon: const Icon(Icons.swap_horiz_rounded),
-                selectedIcon: const Icon(Icons.swap_horiz_rounded),
-                label: s.t('tab.files'),
-              ),
-              NavigationDestination(
-                icon: const Icon(Icons.settings_outlined),
-                selectedIcon: const Icon(Icons.settings_rounded),
-                label: s.t('tab.settings'),
-              ),
-            ],
-          ),
+        bottomNavigationBar: SynAckMobileBottomNav(
+          selectedIndex: _tabIndex,
+          onSelect: _selectTab,
+          items: [
+            (
+              label: s.t('tab.devices'),
+              icon: Icons.devices_outlined,
+              activeIcon: Icons.devices_rounded,
+              badgeCount: 0,
+            ),
+            (
+              label: s.t('tab.groups'),
+              icon: Icons.hub_outlined,
+              activeIcon: Icons.hub_rounded,
+              badgeCount: pendingJoins.length,
+            ),
+            (
+              label: s.t('tab.files'),
+              icon: Icons.swap_horiz_rounded,
+              activeIcon: Icons.swap_horiz_rounded,
+              badgeCount: 0,
+            ),
+            (
+              label: s.t('tab.settings'),
+              icon: Icons.tune_outlined,
+              activeIcon: Icons.tune_rounded,
+              badgeCount: 0,
+            ),
+          ],
         ),
       );
     }
@@ -236,13 +355,13 @@ class _SynAckShellState extends State<_SynAckShell> {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       return DropTarget(
         onDragEntered: (_) {
-          if (mounted) setState(() => _dragging = true);
+          if (mounted && !_dragging) setState(() => _dragging = true);
         },
         onDragExited: (_) {
-          if (mounted) setState(() => _dragging = false);
+          if (mounted && _dragging) setState(() => _dragging = false);
         },
         onDragDone: (details) {
-          if (mounted) setState(() => _dragging = false);
+          if (mounted && _dragging) setState(() => _dragging = false);
           final paths = details.files.map((f) => f.path).where((p) => p.isNotEmpty).toList();
           if (paths.isNotEmpty) {
             ctrl.enqueuePendingFiles(paths, source: 'drop');
@@ -251,52 +370,20 @@ class _SynAckShellState extends State<_SynAckShell> {
         child: Stack(
           children: [
             scaffold,
-            if (_dragging)
-              Positioned.fill(
+            Positioned.fill(
+              child: ExcludeSemantics(
+                excluding: !_dragging,
                 child: IgnorePointer(
-                  child: Container(
-                    color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.86),
-                    padding: const EdgeInsets.all(24),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: Theme.of(context).colorScheme.primary,
-                          width: 2,
-                        ),
-                      ),
-                      child: Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.file_upload_outlined,
-                              size: 40,
-                              color: Theme.of(context).colorScheme.primary,
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              s.t('drop.overlay_title'),
-                              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              ctrl.pairedSession != null
-                                  ? '松开后可一键发送给 ${ctrl.pairedSession!.peerName}'
-                                  : s.t('drop.overlay_sub'),
-                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                    color: context.palette.onSurfaceVariant,
-                                  ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+                  ignoring: !_dragging,
+                  child: AnimatedOpacity(
+                    duration: SynAckMotion.duration(context, SynAckMotion.micro),
+                    curve: SynAckMotion.enterCurve,
+                    opacity: _dragging ? 1.0 : 0.0,
+                    child: _buildDesktopDropOverlay(context, ctrl, s),
                   ),
                 ),
               ),
+            ),
           ],
         ),
       );
@@ -305,223 +392,147 @@ class _SynAckShellState extends State<_SynAckShell> {
     return scaffold;
   }
 
-  Widget _buildDesktopSidebar(BuildContext context, AppController ctrl, S s) {
+  /// Direction A Architectural Top Header (Windows & Linux).
+  Widget _buildDesktopArchitecturalHeader(
+    BuildContext context,
+    AppController ctrl,
+    S s,
+    double width,
+    int pendingJoinCount,
+  ) {
+    final info = ctrl.info;
     final theme = Theme.of(context);
     final pal = context.palette;
+    final showDeviceName = width >= 960;
+    final showFingerprint = width >= 840;
+    final isLive = ctrl.pairedSession != null || ctrl.discoverable || ctrl.isConnectingOrActive;
 
     return Container(
-      width: 196,
+      constraints: const BoxConstraints(minHeight: 56),
       color: pal.surfaceLowest,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      child: Row(
         children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            child: Row(
-              children: [
-                Container(
-                  width: 28,
-                  height: 28,
-                  decoration: BoxDecoration(
-                    color: SynAckColors.brandBlue,
-                    borderRadius: BorderRadius.circular(7),
-                  ),
-                  child: const Icon(Icons.swap_horiz_rounded, color: Colors.white, size: 18),
+          const SynAckMark(size: 26),
+          const SizedBox(width: 10),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Text(
+                s.isEn ? 'SynAck' : '握手',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.2,
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    s.t('app.title'),
-                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-                    overflow: TextOverflow.ellipsis,
+              ),
+              if (!s.isEn) ...[
+                const SizedBox(width: 5),
+                Text(
+                  'SYNACK',
+                  style: SynAckTheme.mono(
+                    context,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: 0.9,
+                    color: pal.onSurfaceVariant,
                   ),
                 ),
               ],
-            ),
+            ],
           ),
-          const SizedBox(height: 20),
-          _navItem(context, 0, Icons.devices_outlined, s.t('tab.devices')),
-          const SizedBox(height: 4),
-          _navItem(
-            context,
-            1,
-            Icons.hub_outlined,
-            s.t('tab.groups'),
-            badgeCount: ctrl.allPendingGroupJoins.length,
+          const SizedBox(width: 22),
+          SynAckTopSegmentedNav(
+            selectedIndex: _tabIndex,
+            onSelect: _selectTab,
+            items: [
+              (label: s.t('tab.devices'), badgeCount: 0),
+              (label: s.t('tab.groups'), badgeCount: pendingJoinCount),
+              (label: s.t('tab.files'), badgeCount: 0),
+              (label: s.t('tab.settings'), badgeCount: 0),
+            ],
           ),
-          const SizedBox(height: 4),
-          _navItem(context, 2, Icons.swap_horiz_rounded, s.t('tab.files')),
-          const SizedBox(height: 4),
-          _navItem(context, 3, Icons.settings_outlined, s.t('tab.settings')),
           const Spacer(),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: pal.surfaceLow,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: pal.outlineVariant),
+          if (showDeviceName) ...[
+            Text(
+              info?.deviceName ?? 'SynAck',
+              style: SynAckTheme.mono(context, fontSize: 12, fontWeight: FontWeight.w600),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
-            child: Row(
-              children: [
-                Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: (ctrl.pairedSession != null || ctrl.info?.state == 'idle')
-                        ? pal.success
-                        : theme.colorScheme.primary,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    ctrl.pairedSession != null
-                        ? '已连接 · ${ctrl.pairedSession!.peerName}'
-                        : (ctrl.statusMessage.isEmpty ? s.t('status.idle') : ctrl.statusMessage),
-                    style: theme.textTheme.labelSmall?.copyWith(color: pal.onSurfaceVariant),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+            _headerRuleDivider(pal),
+          ],
+          if (showFingerprint && (info?.fingerprint.isNotEmpty ?? false)) ...[
+            Text(
+              info!.fingerprint,
+              style: SynAckTheme.mono(context, fontSize: 11.5, color: pal.onSurfaceVariant),
             ),
+            _headerRuleDivider(pal),
+          ],
+          SynAckStatusPill(
+            label: (info?.ipv6Ready == true) ? s.t('status.ipv6_ready') : s.t('status.ipv6_none'),
+            dotColor: (info?.ipv6Ready == true) ? pal.success : pal.onSurfaceVariant,
+            backgroundColor: (info?.ipv6Ready == true) ? pal.successContainer : pal.surfaceLow,
+            foregroundColor: (info?.ipv6Ready == true) ? pal.success : pal.onSurfaceVariant,
+            pulsing: isLive && (info?.ipv6Ready == true),
           ),
         ],
       ),
     );
   }
 
-  Widget _navItem(BuildContext context, int index, IconData icon, String label, {int badgeCount = 0}) {
-    final active = _tabIndex == index;
-    final theme = Theme.of(context);
-    final pal = context.palette;
-
-    return InkWell(
-      borderRadius: BorderRadius.circular(8),
-      onTap: () {
-        setState(() => _tabIndex = index);
-        if (index == 0 || index == 1 || index == 2) widget.ctrl.refreshAll();
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-        decoration: BoxDecoration(
-          color: active ? theme.colorScheme.primaryContainer.withValues(alpha: 0.65) : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              size: 18,
-              color: active ? theme.colorScheme.primary : pal.onSurfaceVariant,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                label,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                  color: active ? theme.colorScheme.primary : theme.colorScheme.onSurface,
-                ),
-              ),
-            ),
-            if (badgeCount > 0)
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                decoration: BoxDecoration(
-                  color: pal.warningContainer,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  '$badgeCount',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: pal.warning,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+  Widget _headerRuleDivider(SynAckPalette pal) {
+    return Container(
+      width: 1,
+      height: 14,
+      margin: const EdgeInsets.symmetric(horizontal: 12),
+      color: pal.outlineVariant,
     );
   }
 
-  Widget _buildWeakJoinGlobalBanner(BuildContext context, AppController ctrl, S s, PendingJoinModel pj) {
-    final theme = Theme.of(context);
+  /// Quiet architectural telemetry footer strip (Desktop).
+  Widget _buildDesktopTelemetryFooter(BuildContext context, AppController ctrl, S s) {
     final pal = context.palette;
+    final paired = ctrl.pairedSession;
+    final activeGroups = ctrl.groups.where((g) => g.active).length;
+
+    final statusText = paired != null
+        ? '持久加密通道 · ${paired.peerName} (${paired.connectionTier} · TLS 1.3)'
+        : (activeGroups > 0
+            ? '群组在线 · $activeGroups 个覆盖网活跃'
+            : (ctrl.statusMessage.isEmpty ? s.t('status.idle') : ctrl.statusMessage));
+
+    final isLive = paired != null || activeGroups > 0 || ctrl.discoverable;
+
     return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-      decoration: BoxDecoration(
-        color: pal.warningContainer.withValues(alpha: 0.72),
-        border: Border(bottom: BorderSide(color: pal.warning.withValues(alpha: 0.35))),
-      ),
+      constraints: const BoxConstraints(minHeight: 30),
+      color: pal.surfaceLowest,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
       child: Row(
         children: [
-          Icon(Icons.person_add_outlined, size: 16, color: pal.warning),
+          SynAckPulseDot(
+            color: isLive ? pal.success : pal.onSurfaceVariant,
+            size: 6,
+            pulsing: ctrl.isConnectingOrActive,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              '「${pj.applicantName}」申请加入群组「${pj.groupName}」（任意一人核对同意即可）',
-              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+              statusText,
+              style: SynAckTheme.mono(context, fontSize: 11, color: pal.onSurfaceVariant),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          const SizedBox(width: 8),
-          TextButton(
-            onPressed: () => showReviewGroupJoinDialog(context, ctrl, s, pj),
-            style: TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            ),
-            child: Text(s.t('groups.review_join')),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDesktopTopBar(BuildContext context, AppController ctrl, S s) {
-    final info = ctrl.info;
-    final theme = Theme.of(context);
-    final pal = context.palette;
-
-    return Container(
-      height: 50,
-      color: pal.surfaceLowest,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
-      child: Row(
-        children: [
+          const SizedBox(width: 16),
           Text(
-            info?.deviceName ?? 'SynAck',
-            style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(width: 12),
-          Text(
-            '指纹 ${info?.fingerprint ?? ""}',
-            style: SynAckTheme.mono(context, fontSize: 12, color: pal.onSurfaceVariant),
-          ),
-          const Spacer(),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: (info?.ipv6Ready == true) ? pal.successContainer : pal.surfaceLow,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(
-                color: (info?.ipv6Ready == true)
-                    ? pal.success.withValues(alpha: 0.3)
-                    : pal.outlineVariant,
-              ),
-            ),
-            child: Text(
-              (info?.ipv6Ready == true) ? s.t('status.ipv6_ready') : s.t('status.ipv6_none'),
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: (info?.ipv6Ready == true) ? pal.success : pal.onSurfaceVariant,
-                fontWeight: FontWeight.w600,
-              ),
+            'TLS 1.3 · BLAKE3 · ZERO-RELAY',
+            style: SynAckTheme.mono(
+              context,
+              fontSize: 10.5,
+              letterSpacing: 0.6,
+              color: pal.onSurfaceVariant,
             ),
           ),
         ],
@@ -533,56 +544,91 @@ class _SynAckShellState extends State<_SynAckShell> {
     final info = ctrl.info;
     final theme = Theme.of(context);
     final pal = context.palette;
+    final connected = ctrl.pairedSession != null;
+    final ipv6 = info?.ipv6Ready == true;
 
     return AppBar(
       backgroundColor: pal.surfaceLowest,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       scrolledUnderElevation: 0,
+      toolbarHeight: 52,
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(1),
         child: Divider(height: 1, thickness: 1, color: pal.outlineVariant),
       ),
       title: Row(
         children: [
-          Container(
-            width: 24,
-            height: 24,
-            decoration: BoxDecoration(
-              color: SynAckColors.brandBlue,
-              borderRadius: BorderRadius.circular(6),
+          const SynAckMark(size: 24),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  info?.deviceName ?? s.t('app.title'),
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (info?.fingerprint.isNotEmpty ?? false)
+                  Text(
+                    info!.fingerprint,
+                    style: SynAckTheme.mono(context, fontSize: 10.5, color: pal.onSurfaceVariant),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+              ],
             ),
-            child: const Icon(Icons.swap_horiz_rounded, color: Colors.white, size: 15),
           ),
           const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              info?.deviceName ?? s.t('app.title'),
-              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: (ctrl.pairedSession != null || info?.ipv6Ready == true)
-                  ? pal.successContainer
-                  : pal.surfaceLow,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Text(
-              ctrl.pairedSession != null
-                  ? '已连接'
-                  : ((info?.ipv6Ready == true) ? 'IPv6 就绪' : '局域网'),
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: (ctrl.pairedSession != null || info?.ipv6Ready == true)
-                    ? pal.success
-                    : pal.onSurfaceVariant,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
+          SynAckStatusPill(
+            label: connected ? '已连接' : (ipv6 ? 'IPv6 就绪' : '局域网'),
+            dotColor: (connected || ipv6) ? pal.success : pal.onSurfaceVariant,
+            backgroundColor: (connected || ipv6) ? pal.successContainer : pal.surfaceLow,
+            foregroundColor: (connected || ipv6) ? pal.success : pal.onSurfaceVariant,
+            pulsing: connected || ctrl.isConnectingOrActive,
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildWeakJoinGlobalBanner(BuildContext context, AppController ctrl, S s, PendingJoinModel pj) {
+    final theme = Theme.of(context);
+    final pal = context.palette;
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+        decoration: BoxDecoration(
+          color: pal.warningContainer,
+          border: Border(bottom: BorderSide(color: pal.warning.withValues(alpha: 0.35))),
+        ),
+        child: Row(
+          children: [
+            SynAckPulseDot(color: pal.warning, size: 7, pulsing: true),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                '「${pj.applicantName}」申请加入群组「${pj.groupName}」（任意一人核对同意即可）',
+                style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              onPressed: () => showReviewGroupJoinDialog(context, ctrl, s, pj),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                side: BorderSide(color: pal.warning.withValues(alpha: 0.6)),
+              ),
+              child: Text(s.t('groups.review_join')),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -591,49 +637,109 @@ class _SynAckShellState extends State<_SynAckShell> {
     final theme = Theme.of(context);
     final pal = context.palette;
     final active = ctrl.activeProgress;
-    final text = active != null && active.state != 'completed'
-        ? '${active.fileName} · ${active.percent.toStringAsFixed(1)}% · ${active.speedMbps.toStringAsFixed(1)} MB/s'
+    final hasProgress = active != null && active.state != 'completed';
+    final text = hasProgress
+        ? '${active.fileName}  ·  ${active.percent.toStringAsFixed(1)}%  ·  ${active.speedMbps.toStringAsFixed(1)} MB/s'
         : (ctrl.statusMessage.isNotEmpty ? ctrl.statusMessage : '正在处理连接...');
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
         color: pal.surfaceLow,
         border: Border(bottom: BorderSide(color: pal.outlineVariant)),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          SizedBox(
-            width: 14,
-            height: 14,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: theme.colorScheme.primary,
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+            child: Row(
+              children: [
+                SynAckPulseDot(color: pal.success, size: 7, pulsing: true),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    text,
+                    style: hasProgress
+                        ? SynAckTheme.mono(context, fontSize: 12, fontWeight: FontWeight.w500)
+                        : theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w500),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (ctrl.connectingSession || ctrl.sending || hasProgress) ...[
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: ctrl.cancelTransfer,
+                    style: TextButton.styleFrom(
+                      foregroundColor: theme.colorScheme.error,
+                      visualDensity: VisualDensity.compact,
+                      minimumSize: const Size(0, 30),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    ),
+                    child: Text(s.t('files.cancel')),
+                  ),
+                ],
+              ],
             ),
           ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              text,
-              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w500),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          if (ctrl.connectingSession || ctrl.sending || (active != null && active.state != 'completed')) ...[
-            const SizedBox(width: 8),
-            TextButton(
-              onPressed: ctrl.cancelTransfer,
-              style: TextButton.styleFrom(
-                foregroundColor: theme.colorScheme.error,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          if (hasProgress)
+            TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: (active.percent / 100.0).clamp(0.0, 1.0)),
+              duration: SynAckMotion.duration(context, SynAckMotion.progress),
+              curve: SynAckMotion.enterCurve,
+              builder: (context, value, _) => LinearProgressIndicator(
+                value: value,
+                minHeight: 2,
+                backgroundColor: pal.outlineVariant.withValues(alpha: 0.4),
+                color: pal.success,
+                semanticsLabel: '文件传输进度',
+                semanticsValue: '${active.percent.toStringAsFixed(0)}%',
               ),
-              child: Text(s.t('files.cancel')),
             ),
-          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopDropOverlay(BuildContext context, AppController ctrl, S s) {
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return Container(
+      color: theme.colorScheme.surface.withValues(alpha: 0.90),
+      padding: const EdgeInsets.all(24),
+      child: AnimatedScale(
+        scale: _dragging ? 1.0 : 0.98,
+        duration: SynAckMotion.duration(context, SynAckMotion.micro),
+        curve: SynAckMotion.enterCurve,
+        child: Container(
+          decoration: BoxDecoration(
+            color: pal.surfaceLowest,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: theme.colorScheme.primary, width: 1.5),
+          ),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SynAckMark(size: 36),
+                const SizedBox(height: 14),
+                Text(
+                  s.t('drop.overlay_title'),
+                  style: theme.textTheme.titleMedium,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  ctrl.pairedSession != null
+                      ? '松开后可一键发送给 ${ctrl.pairedSession!.peerName}'
+                      : s.t('drop.overlay_sub'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

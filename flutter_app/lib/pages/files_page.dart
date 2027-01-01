@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import '../core/android_native.dart';
 import '../core/app_controller.dart';
 import '../l10n/strings.dart';
+import '../theme/synack_motion.dart';
 import '../theme/synack_theme.dart';
+import '../widgets/synack_components.dart';
 
 class FilesPage extends StatelessWidget {
   const FilesPage({super.key, required this.ctrl, required this.s});
@@ -40,7 +42,6 @@ class FilesPage extends StatelessWidget {
         }
         String uri = contentUri;
         if (uri.isEmpty && path.isNotEmpty) {
-          // Auto-migrate legacy private-storage files from v0.2.0/v0.2.1 into public Download/SynAck.
           final migrated = await ctrl.migrateHistoryFileToDownloads(id, path, fileName);
           if (migrated != null && migrated.contentUri.isNotEmpty) {
             uri = migrated.contentUri;
@@ -75,146 +76,191 @@ class FilesPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isWide = MediaQuery.sizeOf(context).width >= 880;
-    final pad = isWide ? 24.0 : 16.0;
+    final isWide = MediaQuery.sizeOf(context).width >= 860;
+    final pad = isWide ? 28.0 : 16.0;
     final theme = Theme.of(context);
     final pal = context.palette;
     final active = ctrl.activeProgress;
+    final hasActive = active != null && active.state != 'completed';
 
     return SingleChildScrollView(
       padding: EdgeInsets.all(pad),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (active != null && active.state != 'completed') ...[
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(18),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          s.t('files.active'),
-                          style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        const Spacer(),
-                        Text(
-                          '${active.percent.toStringAsFixed(1)}%',
-                          style: SynAckTheme.mono(
-                            context,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: theme.colorScheme.primary,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      active.fileName,
-                      style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
-                    ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(999),
-                      child: LinearProgressIndicator(
-                        value: (active.percent / 100.0).clamp(0.0, 1.0),
-                        minHeight: 6,
-                        backgroundColor: pal.surfaceContainer,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          '${active.speedMbps.toStringAsFixed(1)} MB/s · ${active.activeConns} 连接 · ${formatBytes(active.bytesTransferred)} / ${formatBytes(active.totalBytes)}',
-                          style: SynAckTheme.mono(
-                            context,
-                            fontSize: 12,
-                            color: pal.onSurfaceVariant,
-                          ),
-                        ),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            OutlinedButton(
-                              onPressed: ctrl.togglePause,
-                              child: Text(ctrl.isPaused ? s.t('files.resume') : s.t('files.pause')),
-                            ),
-                            const SizedBox(width: 8),
-                            OutlinedButton(
-                              onPressed: ctrl.cancelTransfer,
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: theme.colorScheme.error,
-                              ),
-                              child: Text(s.t('files.cancel')),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ],
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 960),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Active Transfer Telemetry Hero
+              SynAckAnimatedExpand(
+                visible: hasActive,
+                child: hasActive
+                    ? Padding(
+                        padding: const EdgeInsets.only(bottom: 24),
+                        child: _buildActiveTransferSheet(context, active),
+                      )
+                    : const SizedBox.shrink(),
+              ),
+
+              // Transfer History Header + Clean Hairline List
+              SynAckSectionHeader(
+                code: 'LOG',
+                title: '${s.t('files.history')} (${ctrl.history.length})',
+                trailing: TextButton.icon(
+                  onPressed: ctrl.refreshAll,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: Text(s.t('files.refresh')),
                 ),
               ),
-            ),
-            const SizedBox(height: 16),
-          ],
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          s.t('files.history'),
-                          style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                        ),
+              const SizedBox(height: 10),
+              SynAckSheet(
+                padding: ctrl.history.isEmpty
+                    ? const EdgeInsets.symmetric(vertical: 38, horizontal: 16)
+                    : const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+                child: ctrl.history.isEmpty
+                    ? Column(
+                        children: [
+                          Icon(Icons.swap_horiz_rounded, size: 28, color: pal.onSurfaceVariant),
+                          const SizedBox(height: 10),
+                          Text(
+                            s.t('files.empty'),
+                            style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      )
+                    : Column(
+                        children: [
+                          for (var i = 0; i < ctrl.history.length; i++) ...[
+                            if (i > 0) Divider(height: 1, color: pal.outlineVariant),
+                            _buildHistoryRow(context, ctrl.history[i], isWide: isWide),
+                          ],
+                        ],
                       ),
-                      TextButton.icon(
-                        onPressed: ctrl.refreshAll,
-                        icon: const Icon(Icons.refresh_rounded, size: 16),
-                        label: Text(s.t('files.refresh')),
-                      ),
-                    ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActiveTransferSheet(BuildContext context, ActiveProgress active) {
+    final theme = Theme.of(context);
+    final pal = context.palette;
+
+    return SynAckSheet(
+      borderColor: pal.success.withValues(alpha: 0.55),
+      borderWidth: 1.2,
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              SynAckPulseDot(color: pal.success, size: 7.5, pulsing: !ctrl.isPaused),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  s.t('files.active'),
+                  style: theme.textTheme.labelMedium?.copyWith(color: pal.onSurfaceVariant),
+                ),
+              ),
+              TweenAnimationBuilder<double>(
+                tween: Tween<double>(end: active.percent.clamp(0.0, 100.0)),
+                duration: SynAckMotion.duration(context, SynAckMotion.progress),
+                curve: SynAckMotion.enterCurve,
+                builder: (ctx, val, _) => Text(
+                  '${val.toStringAsFixed(1)}%',
+                  style: SynAckTheme.mono(
+                    ctx,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                    color: pal.success,
                   ),
-                  const SizedBox(height: 12),
-                  if (ctrl.history.isEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: pal.surfaceLow,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        s.t('files.empty'),
-                        style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
-                        textAlign: TextAlign.center,
-                      ),
-                    )
-                  else
-                    Column(
-                      children: ctrl.history.map((rec) => _buildHistoryItem(context, rec)).toList(),
-                    ),
-                ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            active.fileName,
+            style: theme.textTheme.titleSmall,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: (active.percent / 100.0).clamp(0.0, 1.0)),
+              duration: SynAckMotion.duration(context, SynAckMotion.progress),
+              curve: SynAckMotion.enterCurve,
+              builder: (ctx, v, _) => LinearProgressIndicator(
+                value: v,
+                minHeight: 5,
+                backgroundColor: pal.surfaceContainer,
+                color: pal.success,
+                semanticsLabel: '文件传输进度',
+                semanticsValue: '${active.percent.toStringAsFixed(0)}%',
               ),
             ),
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 12,
+            runSpacing: 10,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  SynAckStatusPill(
+                    label: '${active.speedMbps.toStringAsFixed(1)} MB/s',
+                    mono: true,
+                    backgroundColor: pal.surfaceLow,
+                    foregroundColor: theme.colorScheme.onSurface,
+                  ),
+                  SynAckStatusPill(
+                    label: '${active.activeConns} 并发',
+                    mono: true,
+                  ),
+                  SynAckStatusPill(
+                    label: '${formatBytes(active.bytesTransferred)} / ${formatBytes(active.totalBytes)}',
+                    mono: true,
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  OutlinedButton(
+                    onPressed: ctrl.togglePause,
+                    style: OutlinedButton.styleFrom(minimumSize: const Size(0, 36)),
+                    child: Text(ctrl.isPaused ? s.t('files.resume') : s.t('files.pause')),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: ctrl.cancelTransfer,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: theme.colorScheme.error,
+                      minimumSize: const Size(0, 36),
+                    ),
+                    child: Text(s.t('files.cancel')),
+                  ),
+                ],
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  Widget _buildHistoryItem(BuildContext context, Map<String, dynamic> rec) {
+  Widget _buildHistoryRow(BuildContext context, Map<String, dynamic> rec, {required bool isWide}) {
     final theme = Theme.of(context);
     final pal = context.palette;
 
@@ -229,34 +275,80 @@ class FilesPage extends StatelessWidget {
     final size = ((rec['size'] ?? 0) as num).toInt();
     final isOk = status == 'completed';
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: pal.surfaceLow,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: pal.outlineVariant),
-      ),
+    final actions = Wrap(
+      spacing: 8,
+      runSpacing: 10,
+      children: [
+        if (localPath.isNotEmpty || contentUri.isNotEmpty)
+          OutlinedButton(
+            onPressed: () => _openLocal(
+              context,
+              localPath,
+              id: id,
+              fileName: fileName,
+              contentUri: contentUri,
+            ),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 34),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+            ),
+            child: Text(s.t('files.open')),
+          ),
+        if (localPath.isNotEmpty || Platform.isAndroid)
+          OutlinedButton(
+            onPressed: () => _openLocal(
+              context,
+              localPath,
+              revealFolder: true,
+            ),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 34),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+            ),
+            child: Text(s.t('files.locate')),
+          ),
+        if (localPath.isNotEmpty)
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: localPath));
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(s.t('devices.copied'))),
+              );
+            },
+            style: TextButton.styleFrom(
+              minimumSize: const Size(0, 34),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            child: Text(s.t('files.copy_path')),
+          ),
+        TextButton(
+          onPressed: () => ctrl.removeHistory(id),
+          style: TextButton.styleFrom(
+            foregroundColor: theme.colorScheme.error,
+            minimumSize: const Size(0, 34),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+          ),
+          child: Text(s.t('files.delete_record')),
+        ),
+      ],
+    );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                decoration: BoxDecoration(
-                  color: isOk ? pal.successContainer : pal.errorContainer,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  isSend ? '↑ 发送' : '↓ 接收',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: isOk ? pal.success : theme.colorScheme.error,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
+              SynAckStatusPill(
+                label: isSend ? '↑ 发送' : '↓ 接收',
+                backgroundColor: isOk ? pal.successContainer : pal.errorContainer,
+                foregroundColor: isOk ? pal.success : theme.colorScheme.error,
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   fileName,
@@ -265,69 +357,29 @@ class FilesPage extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 10),
               Text(
                 formatBytes(size),
-                style: SynAckTheme.mono(context, fontSize: 12, color: pal.onSurfaceVariant),
+                style: SynAckTheme.mono(context, fontSize: 12, fontWeight: FontWeight.w600),
               ),
             ],
           ),
           const SizedBox(height: 6),
           Text(
-            '对方：$peer · 状态：$status',
-            style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+            '对方 $peer · 状态 $status',
+            style: SynAckTheme.mono(context, fontSize: 11, color: pal.onSurfaceVariant),
           ),
           if (localPath.isNotEmpty) ...[
-            const SizedBox(height: 2),
+            const SizedBox(height: 3),
             Text(
               localPath,
-              style: SynAckTheme.mono(context, fontSize: 11.5, color: pal.onSurfaceVariant),
-              maxLines: 2,
+              style: SynAckTheme.mono(context, fontSize: 11, color: pal.onSurfaceVariant),
+              maxLines: isWide ? 1 : 2,
               overflow: TextOverflow.ellipsis,
             ),
           ],
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (localPath.isNotEmpty || contentUri.isNotEmpty)
-                OutlinedButton(
-                  onPressed: () => _openLocal(
-                    context,
-                    localPath,
-                    id: id,
-                    fileName: fileName,
-                    contentUri: contentUri,
-                  ),
-                  child: Text(s.t('files.open')),
-                ),
-              if (localPath.isNotEmpty || Platform.isAndroid)
-                OutlinedButton(
-                  onPressed: () => _openLocal(
-                    context,
-                    localPath,
-                    revealFolder: true,
-                  ),
-                  child: Text(s.t('files.locate')),
-                ),
-              if (localPath.isNotEmpty)
-                OutlinedButton(
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: localPath));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text(s.t('devices.copied'))),
-                    );
-                  },
-                  child: Text(s.t('files.copy_path')),
-                ),
-              TextButton(
-                onPressed: () => ctrl.removeHistory(id),
-                style: TextButton.styleFrom(foregroundColor: theme.colorScheme.error),
-                child: Text(s.t('files.delete_record')),
-              ),
-            ],
-          ),
+          actions,
         ],
       ),
     );

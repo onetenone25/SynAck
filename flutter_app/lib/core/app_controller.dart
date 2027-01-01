@@ -31,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.4.0').toString(),
+        appVersion: (m['app_version'] ?? '0.4.1').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
