@@ -12,6 +12,7 @@ import (
 
 	"synack/internal/crypto"
 	"synack/internal/discovery"
+	"synack/internal/group"
 	"synack/internal/handshake"
 	"synack/internal/logx"
 	"synack/internal/manifest"
@@ -47,6 +48,7 @@ const (
 	EventNotice         EventKind = "notice"
 	EventError          EventKind = "error"
 	EventSessionChanged EventKind = "session_changed"
+	EventGroupChanged   EventKind = "group_changed"
 )
 
 // Event is emitted to all UI/CLI subscribers whenever state or progress changes.
@@ -58,6 +60,7 @@ type Event struct {
 	Progress *transfer.Progress
 	Peers    []discovery.Peer
 	Session  *PairedSessionInfo
+	Group    *group.GroupSnapshot
 	Err      error
 }
 
@@ -77,6 +80,7 @@ type App struct {
 	Identity     *crypto.Identity
 	TrustStore   *store.TrustStore
 	HistoryStore *store.HistoryStore
+	GroupStore   *group.Store
 	RateLimiter  *handshake.RateLimiter
 	Logger       *logx.Logger
 
@@ -106,6 +110,10 @@ type App struct {
 	rxInjectCh    chan net.Conn
 	rendezvousMu  sync.Mutex
 	rendezvousEnd func()
+
+	groupMu       sync.RWMutex
+	groups        map[string]*group.Runtime
+	groupAcceptFn func(ctx context.Context, groupID, peerID, peerName string, m manifest.Manifest) (bool, error)
 }
 
 // NewApp initializes storage, structured logging, DPAPI/file identity key, config, and trust store.
@@ -149,6 +157,12 @@ func NewApp(dataDirOverride string) (*App, error) {
 		return nil, err
 	}
 
+	groupStore, err := group.OpenStore(paths.ConfigDir)
+	if err != nil {
+		_ = logger.Close()
+		return nil, err
+	}
+
 	logger.Info("service", "SynAck initialized", map[string]any{
 		"app_version":      version.AppVersion,
 		"protocol_version": version.ProtocolVersion,
@@ -169,16 +183,19 @@ func NewApp(dataDirOverride string) (*App, error) {
 		Identity:     identity,
 		TrustStore:   trustStore,
 		HistoryStore: historyStore,
+		GroupStore:   groupStore,
 		RateLimiter:  handshake.NewRateLimiter(),
 		Logger:       logger,
 		state:        StateIdle,
 		subscribers:  make(map[int]chan Event),
 		sessions:     make(map[string]*attachedSession),
+		groups:       make(map[string]*group.Runtime),
 	}, nil
 }
 
 // Close flushes logs and releases resources cleanly.
 func (a *App) Close() error {
+	a.closeAllGroups()
 	a.DisconnectSession("程序已关闭")
 	a.mu.Lock()
 	for id, ch := range a.subscribers {

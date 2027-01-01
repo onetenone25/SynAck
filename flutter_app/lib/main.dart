@@ -7,6 +7,7 @@ import 'core/app_controller.dart';
 import 'l10n/strings.dart';
 import 'pages/devices_page.dart';
 import 'pages/files_page.dart';
+import 'pages/groups_page.dart';
 import 'pages/settings_page.dart';
 import 'theme/synack_theme.dart';
 import 'widgets/security_dialogs.dart';
@@ -76,7 +77,9 @@ class _SynAckShellState extends State<_SynAckShell> {
     super.initState();
     widget.ctrl.onPendingFilesArrived = () {
       if (!mounted) return;
-      if (_tabIndex != 0) {
+      // Stay on Groups tab if user is already working inside an active group;
+      // otherwise navigate to Devices tab so queued files are immediately actionable.
+      if (_tabIndex != 0 && !(_tabIndex == 1 && widget.ctrl.hasActiveGroups)) {
         setState(() => _tabIndex = 0);
       }
     };
@@ -146,9 +149,11 @@ class _SynAckShellState extends State<_SynAckShell> {
     final isDesktop = MediaQuery.sizeOf(context).width >= 760;
     final page = switch (_tabIndex) {
       0 => DevicesPage(ctrl: ctrl, s: s),
-      1 => FilesPage(ctrl: ctrl, s: s),
+      1 => GroupsPage(ctrl: ctrl, s: s),
+      2 => FilesPage(ctrl: ctrl, s: s),
       _ => SettingsPage(ctrl: ctrl, s: s),
     };
+    final pendingJoins = ctrl.allPendingGroupJoins;
 
     Widget scaffold;
     if (isDesktop) {
@@ -162,6 +167,8 @@ class _SynAckShellState extends State<_SynAckShell> {
                 children: [
                   _buildDesktopTopBar(context, ctrl, s),
                   Divider(height: 1, thickness: 1, color: context.palette.outlineVariant),
+                  if (pendingJoins.isNotEmpty)
+                    _buildWeakJoinGlobalBanner(context, ctrl, s, pendingJoins.first),
                   if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
                   Expanded(child: page),
                 ],
@@ -175,6 +182,8 @@ class _SynAckShellState extends State<_SynAckShell> {
         appBar: _buildMobileAppBar(context, ctrl, s),
         body: Column(
           children: [
+            if (pendingJoins.isNotEmpty)
+              _buildWeakJoinGlobalBanner(context, ctrl, s, pendingJoins.first),
             if (ctrl.isConnectingOrActive) _buildLiveActivityBanner(context, ctrl, s),
             Expanded(child: page),
           ],
@@ -187,13 +196,26 @@ class _SynAckShellState extends State<_SynAckShell> {
             selectedIndex: _tabIndex,
             onDestinationSelected: (i) {
               setState(() => _tabIndex = i);
-              if (i == 0 || i == 1) ctrl.refreshAll();
+              if (i == 0 || i == 1 || i == 2) ctrl.refreshAll();
             },
             destinations: [
               NavigationDestination(
                 icon: const Icon(Icons.devices_outlined),
                 selectedIcon: const Icon(Icons.devices_rounded),
                 label: s.t('tab.devices'),
+              ),
+              NavigationDestination(
+                icon: Badge(
+                  isLabelVisible: pendingJoins.isNotEmpty,
+                  label: Text('${pendingJoins.length}'),
+                  child: const Icon(Icons.hub_outlined),
+                ),
+                selectedIcon: Badge(
+                  isLabelVisible: pendingJoins.isNotEmpty,
+                  label: Text('${pendingJoins.length}'),
+                  child: const Icon(Icons.hub_rounded),
+                ),
+                label: s.t('tab.groups'),
               ),
               NavigationDestination(
                 icon: const Icon(Icons.swap_horiz_rounded),
@@ -321,9 +343,17 @@ class _SynAckShellState extends State<_SynAckShell> {
           const SizedBox(height: 20),
           _navItem(context, 0, Icons.devices_outlined, s.t('tab.devices')),
           const SizedBox(height: 4),
-          _navItem(context, 1, Icons.swap_horiz_rounded, s.t('tab.files')),
+          _navItem(
+            context,
+            1,
+            Icons.hub_outlined,
+            s.t('tab.groups'),
+            badgeCount: ctrl.allPendingGroupJoins.length,
+          ),
           const SizedBox(height: 4),
-          _navItem(context, 2, Icons.settings_outlined, s.t('tab.settings')),
+          _navItem(context, 2, Icons.swap_horiz_rounded, s.t('tab.files')),
+          const SizedBox(height: 4),
+          _navItem(context, 3, Icons.settings_outlined, s.t('tab.settings')),
           const Spacer(),
           Container(
             padding: const EdgeInsets.all(10),
@@ -363,7 +393,7 @@ class _SynAckShellState extends State<_SynAckShell> {
     );
   }
 
-  Widget _navItem(BuildContext context, int index, IconData icon, String label) {
+  Widget _navItem(BuildContext context, int index, IconData icon, String label, {int badgeCount = 0}) {
     final active = _tabIndex == index;
     final theme = Theme.of(context);
     final pal = context.palette;
@@ -372,7 +402,7 @@ class _SynAckShellState extends State<_SynAckShell> {
       borderRadius: BorderRadius.circular(8),
       onTap: () {
         setState(() => _tabIndex = index);
-        if (index == 0 || index == 1) widget.ctrl.refreshAll();
+        if (index == 0 || index == 1 || index == 2) widget.ctrl.refreshAll();
       },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
@@ -388,15 +418,68 @@ class _SynAckShellState extends State<_SynAckShell> {
               color: active ? theme.colorScheme.primary : pal.onSurfaceVariant,
             ),
             const SizedBox(width: 10),
-            Text(
-              label,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                color: active ? theme.colorScheme.primary : theme.colorScheme.onSurface,
+            Expanded(
+              child: Text(
+                label,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  color: active ? theme.colorScheme.primary : theme.colorScheme.onSurface,
+                ),
               ),
             ),
+            if (badgeCount > 0)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: pal.warningContainer,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '$badgeCount',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: pal.warning,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildWeakJoinGlobalBanner(BuildContext context, AppController ctrl, S s, PendingJoinModel pj) {
+    final theme = Theme.of(context);
+    final pal = context.palette;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      decoration: BoxDecoration(
+        color: pal.warningContainer.withValues(alpha: 0.72),
+        border: Border(bottom: BorderSide(color: pal.warning.withValues(alpha: 0.35))),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.person_add_outlined, size: 16, color: pal.warning),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '「${pj.applicantName}」申请加入群组「${pj.groupName}」（任意一人核对同意即可）',
+              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: () => showReviewGroupJoinDialog(context, ctrl, s, pj),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            ),
+            child: Text(s.t('groups.review_join')),
+          ),
+        ],
       ),
     );
   }

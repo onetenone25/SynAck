@@ -31,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.3.6').toString(),
+        appVersion: (m['app_version'] ?? '0.4.0').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
@@ -158,6 +158,189 @@ class PairedSessionInfo {
       );
 }
 
+class GroupMemberModel {
+  const GroupMemberModel({
+    required this.deviceId,
+    required this.name,
+    required this.fingerprint,
+    required this.isSelf,
+    required this.online,
+    required this.isHub,
+    required this.isDesktop,
+    required this.allowRelay,
+    required this.directNeighbor,
+    required this.hopCount,
+    required this.routePath,
+    required this.routeLabel,
+    required this.rttMs,
+  });
+
+  final String deviceId;
+  final String name;
+  final String fingerprint;
+  final bool isSelf;
+  final bool online;
+  final bool isHub;
+  final bool isDesktop;
+  final bool allowRelay;
+  final bool directNeighbor;
+  final int hopCount;
+  final List<String> routePath;
+  final String routeLabel;
+  final int rttMs;
+
+  factory GroupMemberModel.fromJson(Map<String, dynamic> m) => GroupMemberModel(
+        deviceId: (m['device_id'] ?? '').toString(),
+        name: (m['name'] ?? '').toString(),
+        fingerprint: (m['fingerprint'] ?? '').toString(),
+        isSelf: m['is_self'] == true,
+        online: m['online'] == true,
+        isHub: m['is_hub'] == true,
+        isDesktop: m['is_desktop'] == true,
+        allowRelay: m['allow_relay'] == true,
+        directNeighbor: m['direct_neighbor'] == true,
+        hopCount: ((m['hop_count'] ?? -1) as num).toInt(),
+        routePath: m['route_path'] is List
+            ? (m['route_path'] as List).map((e) => e.toString()).toList()
+            : const [],
+        routeLabel: (m['route_label'] ?? '').toString(),
+        rttMs: ((m['rtt_ms'] ?? 0) as num).toInt(),
+      );
+}
+
+class TopologyEdgeModel {
+  const TopologyEdgeModel({
+    required this.from,
+    required this.to,
+    required this.rttMs,
+    required this.kind,
+  });
+
+  final String from;
+  final String to;
+  final int rttMs;
+  final String kind;
+
+  factory TopologyEdgeModel.fromJson(Map<String, dynamic> m) => TopologyEdgeModel(
+        from: (m['from'] ?? '').toString(),
+        to: (m['to'] ?? '').toString(),
+        rttMs: ((m['rtt_ms'] ?? 0) as num).toInt(),
+        kind: (m['kind'] ?? 'ring').toString(),
+      );
+}
+
+class PendingJoinModel {
+  const PendingJoinModel({
+    required this.requestId,
+    required this.groupId,
+    required this.groupName,
+    required this.applicantId,
+    required this.applicantName,
+    required this.applicantFingerprint,
+    required this.verificationCode,
+  });
+
+  final String requestId;
+  final String groupId;
+  final String groupName;
+  final String applicantId;
+  final String applicantName;
+  final String applicantFingerprint;
+  final String verificationCode;
+
+  factory PendingJoinModel.fromJson(Map<String, dynamic> m, String groupName) => PendingJoinModel(
+        requestId: (m['request_id'] ?? '').toString(),
+        groupId: (m['group_id'] ?? '').toString(),
+        groupName: groupName,
+        applicantId: (m['applicant_id'] ?? '').toString(),
+        applicantName: (m['applicant_name'] ?? '新设备').toString(),
+        applicantFingerprint: (m['applicant_fingerprint'] ?? '').toString(),
+        verificationCode: (m['verification_code'] ?? '').toString(),
+      );
+}
+
+class GroupSnapshotModel {
+  const GroupSnapshotModel({
+    required this.id,
+    required this.name,
+    required this.mode,
+    required this.active,
+    required this.listenAddr,
+    required this.topologyMode,
+    required this.onlineCount,
+    required this.totalMembers,
+    required this.hubIds,
+    required this.members,
+    required this.edges,
+    required this.pendingJoins,
+    required this.directLinkCount,
+  });
+
+  final String id;
+  final String name;
+  final String mode; // 'persistent' | 'ephemeral'
+  final bool active;
+  final String listenAddr;
+  final String topologyMode;
+  final int onlineCount;
+  final int totalMembers;
+  final List<String> hubIds;
+  final List<GroupMemberModel> members;
+  final List<TopologyEdgeModel> edges;
+  final List<PendingJoinModel> pendingJoins;
+  final int directLinkCount;
+
+  bool get isPersistent => mode == 'persistent';
+
+  factory GroupSnapshotModel.fromJson(Map<String, dynamic> m) {
+    final gName = (m['name'] ?? '').toString();
+    return GroupSnapshotModel(
+      id: (m['id'] ?? '').toString(),
+      name: gName,
+      mode: (m['mode'] ?? 'persistent').toString(),
+      active: m['active'] == true,
+      listenAddr: (m['listen_addr'] ?? '').toString(),
+      topologyMode: (m['topology_mode'] ?? 'standby').toString(),
+      onlineCount: ((m['online_count'] ?? 0) as num).toInt(),
+      totalMembers: ((m['total_members'] ?? 0) as num).toInt(),
+      hubIds: m['hub_ids'] is List
+          ? (m['hub_ids'] as List).map((e) => e.toString()).toList()
+          : const [],
+      members: m['members'] is List
+          ? (m['members'] as List)
+              .whereType<Map<String, dynamic>>()
+              .map(GroupMemberModel.fromJson)
+              .toList()
+          : const [],
+      edges: m['edges'] is List
+          ? (m['edges'] as List)
+              .whereType<Map<String, dynamic>>()
+              .map(TopologyEdgeModel.fromJson)
+              .toList()
+          : const [],
+      pendingJoins: m['pending_joins'] is List
+          ? (m['pending_joins'] as List)
+              .whereType<Map<String, dynamic>>()
+              .map((j) => PendingJoinModel.fromJson(j, gName))
+              .toList()
+          : const [],
+      directLinkCount: ((m['direct_link_count'] ?? 0) as num).toInt(),
+    );
+  }
+}
+
+class GroupJoinWaitInfo {
+  const GroupJoinWaitInfo({
+    required this.verificationCode,
+    required this.groupName,
+    required this.inviterName,
+  });
+
+  final String verificationCode;
+  final String groupName;
+  final String inviterName;
+}
+
 class AppController extends ChangeNotifier {
   SynAckFFI? _ffi;
   StreamSubscription<Map<String, dynamic>>? _sub;
@@ -170,6 +353,27 @@ class AppController extends ChangeNotifier {
   List<Map<String, dynamic>> nearbyPeers = [];
   List<Map<String, dynamic>> trustedDevices = [];
   List<Map<String, dynamic>> history = [];
+  List<GroupSnapshotModel> groups = [];
+  String? selectedGroupId;
+  bool joiningGroup = false;
+  GroupJoinWaitInfo? joiningWaitInfo;
+  bool groupSending = false;
+
+  List<PendingJoinModel> get allPendingGroupJoins => [
+        for (final g in groups) ...g.pendingJoins,
+      ];
+
+  GroupSnapshotModel? get selectedGroup {
+    if (groups.isEmpty) return null;
+    if (selectedGroupId != null) {
+      for (final g in groups) {
+        if (g.id == selectedGroupId) return g;
+      }
+    }
+    return groups.first;
+  }
+
+  bool get hasActiveGroups => groups.any((g) => g.active);
 
   bool scanning = false;
   bool discoverable = false;
@@ -273,7 +477,23 @@ class AppController extends ChangeNotifier {
     if (histRes['ok'] == true && histRes['data'] is List) {
       history = (histRes['data'] as List).cast<Map<String, dynamic>>();
     }
+    final grpRes = _ffi!.call('list_groups');
+    if (grpRes['ok'] == true && grpRes['data'] is List) {
+      _applyGroupsRaw(grpRes['data'] as List);
+    }
     notifyListeners();
+  }
+
+  void _applyGroupsRaw(List<dynamic> raw) {
+    groups = raw
+        .whereType<Map<String, dynamic>>()
+        .map(GroupSnapshotModel.fromJson)
+        .toList();
+    if (selectedGroupId != null && !groups.any((g) => g.id == selectedGroupId)) {
+      selectedGroupId = groups.isNotEmpty ? groups.first.id : null;
+    } else if (selectedGroupId == null && groups.isNotEmpty) {
+      selectedGroupId = groups.first.id;
+    }
   }
 
   void _syncForegroundService({String? title, String? text, int progress = -1, int max = 100}) {
@@ -282,8 +502,10 @@ class AppController extends ChangeNotifier {
     final shouldRun = discoverable ||
         receivingRemote ||
         pairedSession != null ||
+        hasActiveGroups ||
         connectingSession ||
         sending ||
+        groupSending ||
         st == 'connected' ||
         st == 'handshaking' ||
         st == 'awaiting_verify' ||
@@ -527,6 +749,83 @@ class AppController extends ChangeNotifier {
         _syncForegroundService();
         break;
 
+      case 'group_changed':
+        if (data['groups'] is List) {
+          _applyGroupsRaw(data['groups'] as List);
+        } else {
+          final grpRes = _ffi?.call('list_groups');
+          if (grpRes != null && grpRes['ok'] == true && grpRes['data'] is List) {
+            _applyGroupsRaw(grpRes['data'] as List);
+          }
+        }
+        notifyListeners();
+        _syncForegroundService();
+        break;
+
+      case 'group_join_code':
+        joiningGroup = true;
+        joiningWaitInfo = GroupJoinWaitInfo(
+          verificationCode: (data['verification_code'] ?? '').toString(),
+          groupName: (data['group_name'] ?? '').toString(),
+          inviterName: (data['inviter_name'] ?? '').toString(),
+        );
+        notifyListeners();
+        break;
+
+      case 'group_join_result':
+        joiningGroup = false;
+        joiningWaitInfo = null;
+        if (data['ok'] == true) {
+          if (data['groups'] is List) {
+            _applyGroupsRaw(data['groups'] as List);
+          }
+          if (data['group'] is Map<String, dynamic>) {
+            final g = GroupSnapshotModel.fromJson(data['group'] as Map<String, dynamic>);
+            selectedGroupId = g.id;
+            onInfoNotice?.call('已成功加入群组「${g.name}」');
+          } else {
+            onInfoNotice?.call('已成功加入群组');
+          }
+        } else {
+          onErrorNotice?.call(
+            '加入群组失败',
+            (data['error'] ?? '入群申请未通过或超时').toString(),
+            null,
+          );
+        }
+        notifyListeners();
+        _syncForegroundService();
+        break;
+
+      case 'group_send_result':
+        groupSending = false;
+        activeProgress = null;
+        final wasPendingGroup = _sendingPendingBatch;
+        _sendingPendingBatch = false;
+        if (data['ok'] == true && data['results'] is List) {
+          final list = (data['results'] as List).whereType<Map<String, dynamic>>().toList();
+          final okCnt = list.where((r) => r['success'] == true).length;
+          final failList = list.where((r) => r['success'] != true).toList();
+          if (okCnt > 0 && wasPendingGroup) {
+            clearPendingFiles();
+          }
+          if (failList.isEmpty) {
+            onInfoNotice?.call('群组发送完成：全部 $okCnt 台设备已接收');
+          } else {
+            final errSummary = failList.map((r) => '${r['peer_name']}: ${r['error']}').join('\n');
+            onErrorNotice?.call(
+              '群组发送部分完成（成功 $okCnt / ${list.length}）',
+              errSummary,
+              null,
+            );
+          }
+        } else if (data['ok'] != true) {
+          onErrorNotice?.call('群组发送失败', (data['error'] ?? '未知错误').toString(), null);
+        }
+        refreshAll();
+        _syncForegroundService();
+        break;
+
       case 'error':
         generatingCode = false;
         final code = (data['code'] ?? '').toString();
@@ -743,6 +1042,132 @@ class AppController extends ChangeNotifier {
     if (pendingFiles.isEmpty || target.trim().isEmpty) return;
     _sendingPendingBatch = true;
     sendPaths(target.trim(), List<String>.from(pendingFiles), bypassStun: bypassStun);
+  }
+
+  void sendPendingToGroup(String groupId, {List<String> targetIds = const [], bool broadcastAll = false}) {
+    if (pendingFiles.isEmpty || groupId.isEmpty) return;
+    _sendingPendingBatch = true;
+    sendGroupPaths(groupId, List<String>.from(pendingFiles), targetIds: targetIds, broadcastAll: broadcastAll);
+  }
+
+  void selectGroup(String groupId) {
+    selectedGroupId = groupId;
+    notifyListeners();
+  }
+
+  GroupSnapshotModel? createGroup(String name, String mode) {
+    if (_ffi == null) return null;
+    final res = _ffi!.call('create_group', {'name': name, 'mode': mode});
+    if (res['ok'] == true && res['data'] is Map<String, dynamic>) {
+      final snap = GroupSnapshotModel.fromJson(res['data'] as Map<String, dynamic>);
+      selectedGroupId = snap.id;
+      refreshAll();
+      _syncForegroundService();
+      return snap;
+    }
+    onErrorNotice?.call('创建群组失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    return null;
+  }
+
+  void startGroup(String groupId) {
+    if (_ffi == null) return;
+    final res = _ffi!.call('start_group', {'group_id': groupId});
+    if (res['ok'] == true) {
+      selectedGroupId = groupId;
+      refreshAll();
+      _syncForegroundService();
+      return;
+    }
+    onErrorNotice?.call('群组上线失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+  }
+
+  void stopGroup(String groupId) {
+    if (_ffi == null) return;
+    final res = _ffi!.call('stop_group', {'group_id': groupId});
+    if (res['ok'] == true) {
+      refreshAll();
+      _syncForegroundService();
+    }
+  }
+
+  void leaveGroup(String groupId) {
+    if (_ffi == null) return;
+    final res = _ffi!.call('leave_group', {'group_id': groupId});
+    if (res['ok'] == true) {
+      refreshAll();
+      _syncForegroundService();
+      onInfoNotice?.call('已退出群组');
+    } else {
+      onErrorNotice?.call('退出群组失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
+  }
+
+  String? buildGroupInvite(String groupId) {
+    if (_ffi == null) return null;
+    final res = _ffi!.call('build_group_invite', {'group_id': groupId});
+    if (res['ok'] == true && res['data'] is Map<String, dynamic>) {
+      return (res['data'] as Map<String, dynamic>)['invite_code']?.toString();
+    }
+    onErrorNotice?.call('生成邀请码失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    return null;
+  }
+
+  void joinGroupWithInvite(String inviteCode) {
+    if (_ffi == null) return;
+    joiningGroup = true;
+    joiningWaitInfo = null;
+    notifyListeners();
+    final res = _ffi!.call('join_group', {'invite_code': inviteCode.trim()});
+    if (res['ok'] != true) {
+      joiningGroup = false;
+      notifyListeners();
+      onErrorNotice?.call('发起入群申请失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
+  }
+
+  void resolveGroupJoin(String groupId, String requestId, {required bool approve, String reason = ''}) {
+    if (_ffi == null) return;
+    final res = _ffi!.call('resolve_group_join', {
+      'group_id': groupId,
+      'request_id': requestId,
+      'approve': approve,
+      'reason': reason,
+    });
+    if (res['ok'] == true) {
+      refreshAll();
+      onInfoNotice?.call(approve ? '已同意新设备入群，全群已自动同步' : '已拒绝该入群申请');
+    } else {
+      onErrorNotice?.call('处理入群申请失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
+  }
+
+  void sendGroupPaths(
+    String groupId,
+    List<String> paths, {
+    List<String> targetIds = const [],
+    bool broadcastAll = false,
+  }) {
+    if (_ffi == null || paths.isEmpty) return;
+    groupSending = true;
+    statusMessage = broadcastAll
+        ? '正在向群内所有在线成员发送文件...'
+        : '正在向已选 ${targetIds.length} 台群成员发送文件...';
+    notifyListeners();
+    _syncForegroundService(text: statusMessage);
+
+    final res = _ffi!.call('send_group_paths', {
+      'group_id': groupId,
+      'paths': paths,
+      'target_ids': targetIds,
+      'broadcast_all': broadcastAll,
+    });
+    if (res['ok'] != true) {
+      groupSending = false;
+      statusMessage = '';
+      notifyListeners();
+      _syncForegroundService();
+      onErrorNotice?.call('群组发送失败', (res['error'] ?? '').toString(), res['suggestion']?.toString());
+    }
   }
 
   void sendInSession(List<String> paths) {

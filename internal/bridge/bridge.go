@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"synack/internal/discovery"
+	"synack/internal/group"
 	"synack/internal/handshake"
 	"synack/internal/logx"
 	"synack/internal/manifest"
@@ -113,6 +114,10 @@ func New(dataDir string) (*Bridge, error) {
 			"files":      fileList,
 		})
 	}
+
+	app.SetGroupAcceptManifest(func(ctx context.Context, groupID, peerID, peerName string, m manifest.Manifest) (bool, error) {
+		return b.requestOffer(ctx, fmt.Sprintf("%s（群组）", peerName), m)
+	})
 
 	evCh, unsub := app.Subscribe()
 	b.unsub = unsub
@@ -210,6 +215,12 @@ func (b *Bridge) forwardEvents(evCh <-chan service.Event) {
 		case service.EventSessionChanged:
 			b.pushEvent("session_changed", map[string]any{
 				"session": ev.Session,
+				"message": ev.Message,
+			})
+		case service.EventGroupChanged:
+			b.pushEvent("group_changed", map[string]any{
+				"group":   ev.Group,
+				"groups":  b.App.ListGroups(),
 				"message": ev.Message,
 			})
 		}
@@ -317,6 +328,24 @@ func (b *Bridge) Handle(reqJSON string) string {
 		return encodeOK(map[string]any{"disconnected": disconnected})
 	case "send_in_session":
 		return b.cmdSendInSession(req.Args)
+	case "list_groups":
+		return encodeOK(b.App.ListGroups())
+	case "create_group":
+		return b.cmdCreateGroup(req.Args)
+	case "start_group":
+		return b.cmdStartGroup(req.Args)
+	case "stop_group":
+		return b.cmdStopGroup(req.Args)
+	case "leave_group":
+		return b.cmdLeaveGroup(req.Args)
+	case "build_group_invite":
+		return b.cmdBuildGroupInvite(req.Args)
+	case "join_group":
+		return b.cmdJoinGroup(req.Args)
+	case "resolve_group_join":
+		return b.cmdResolveGroupJoin(req.Args)
+	case "send_group_paths":
+		return b.cmdSendGroupPaths(req.Args)
 	case "pause_transfer":
 		return b.cmdControlTransfer("pause")
 	case "resume_transfer":
@@ -377,8 +406,163 @@ func (b *Bridge) cmdGetInfo() map[string]any {
 		"ipv6_ready":       ipv6.HasGlobalIPv6,
 		"ipv6_summary":     ipv6.Summary,
 		"active_session":   b.App.ActiveSessionInfo(),
+		"groups":           b.App.ListGroups(),
 		"config":           b.App.Config,
 	}
+}
+
+func (b *Bridge) cmdCreateGroup(raw json.RawMessage) string {
+	var args struct {
+		Name string `json:"name"`
+		Mode string `json:"mode"` // "persistent" | "ephemeral"
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "群组参数格式无效", "", err))
+	}
+	mode := group.ModePersistent
+	if strings.EqualFold(strings.TrimSpace(args.Mode), string(group.ModeEphemeral)) {
+		mode = group.ModeEphemeral
+	}
+	snap, err := b.App.CreateGroup(args.Name, mode)
+	if err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(snap)
+}
+
+func (b *Bridge) cmdStartGroup(raw json.RawMessage) string {
+	var args struct {
+		GroupID string `json:"group_id"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.GroupID) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "缺少 group_id", "", err))
+	}
+	snap, err := b.App.StartSavedGroup(strings.TrimSpace(args.GroupID))
+	if err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(snap)
+}
+
+func (b *Bridge) cmdStopGroup(raw json.RawMessage) string {
+	var args struct {
+		GroupID string `json:"group_id"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.GroupID) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "缺少 group_id", "", err))
+	}
+	if err := b.App.StopGroup(strings.TrimSpace(args.GroupID)); err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(map[string]any{"stopped": true, "groups": b.App.ListGroups()})
+}
+
+func (b *Bridge) cmdLeaveGroup(raw json.RawMessage) string {
+	var args struct {
+		GroupID string `json:"group_id"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.GroupID) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "缺少 group_id", "", err))
+	}
+	if err := b.App.LeaveGroup(strings.TrimSpace(args.GroupID)); err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(map[string]any{"left": true, "groups": b.App.ListGroups()})
+}
+
+func (b *Bridge) cmdBuildGroupInvite(raw json.RawMessage) string {
+	var args struct {
+		GroupID string `json:"group_id"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.GroupID) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "缺少 group_id", "", err))
+	}
+	code, err := b.App.BuildGroupInvite(strings.TrimSpace(args.GroupID))
+	if err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(map[string]any{"invite_code": code})
+}
+
+func (b *Bridge) cmdJoinGroup(raw json.RawMessage) string {
+	var args struct {
+		InviteCode string `json:"invite_code"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.InviteCode) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "请粘贴群组邀请码", "", err))
+	}
+	invite := strings.TrimSpace(args.InviteCode)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		snap, err := b.App.JoinGroupWithInvite(ctx, invite, func(code, groupName, inviterName string) {
+			b.pushEvent("group_join_code", map[string]any{
+				"verification_code": code,
+				"group_name":        groupName,
+				"inviter_name":      inviterName,
+			})
+		})
+		if err != nil {
+			b.pushEvent("group_join_result", map[string]any{
+				"ok":    false,
+				"error": err.Error(),
+			})
+			return
+		}
+		b.pushEvent("group_join_result", map[string]any{
+			"ok":     true,
+			"group":  snap,
+			"groups": b.App.ListGroups(),
+		})
+	}()
+	return encodeOK(map[string]any{"joining": true})
+}
+
+func (b *Bridge) cmdResolveGroupJoin(raw json.RawMessage) string {
+	var args struct {
+		GroupID   string `json:"group_id"`
+		RequestID string `json:"request_id"`
+		Approve   bool   `json:"approve"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.GroupID) == "" || strings.TrimSpace(args.RequestID) == "" {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "缺少群组或申请 ID", "", err))
+	}
+	if err := b.App.ResolveGroupJoin(strings.TrimSpace(args.GroupID), strings.TrimSpace(args.RequestID), args.Approve, args.Reason); err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(map[string]any{"resolved": true, "groups": b.App.ListGroups()})
+}
+
+func (b *Bridge) cmdSendGroupPaths(raw json.RawMessage) string {
+	var args struct {
+		GroupID      string   `json:"group_id"`
+		Paths        []string `json:"paths"`
+		TargetIDs    []string `json:"target_ids"`
+		BroadcastAll bool     `json:"broadcast_all"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.GroupID) == "" || len(args.Paths) == 0 {
+		return encodeErr(logx.NewError(logx.ErrInvalidArgument, "缺少群组 ID 或发送路径", "", err))
+	}
+	gid := strings.TrimSpace(args.GroupID)
+	go func() {
+		results, err := b.App.SendPathsToGroup(context.Background(), gid, args.Paths, args.TargetIDs, args.BroadcastAll)
+		if err != nil {
+			b.pushEvent("group_send_result", map[string]any{
+				"ok":       false,
+				"group_id": gid,
+				"error":    err.Error(),
+			})
+			b.pushEvent("error", errorDetails(err, err.Error()))
+			return
+		}
+		b.pushEvent("group_send_result", map[string]any{
+			"ok":       true,
+			"group_id": gid,
+			"results":  results,
+		})
+	}()
+	return encodeOK(map[string]any{"sending": true})
 }
 
 func (b *Bridge) cmdSaveConfig(raw json.RawMessage) string {

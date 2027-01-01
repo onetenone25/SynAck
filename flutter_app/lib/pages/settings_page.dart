@@ -32,6 +32,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _sanitizeLogs = false;
   bool _autoUpdate = false;
   bool _enableRendezvous = true;
+  bool _groupAllowRelay = !Platform.isAndroid;
   bool _exportingDiag = false;
 
   @override
@@ -56,6 +57,9 @@ class _SettingsPageState extends State<SettingsPage> {
     _sanitizeLogs = cfg['sanitize_logs'] == true;
     _autoUpdate = cfg['auto_check_update'] == true;
     _enableRendezvous = cfg['enable_rendezvous'] != false;
+    _groupAllowRelay = cfg.containsKey('group_allow_relay')
+        ? cfg['group_allow_relay'] == true
+        : !Platform.isAndroid;
     final lp = ((cfg['listen_port'] ?? 0) as num).toInt();
     _listenPortCtrl = TextEditingController(text: lp > 0 ? '$lp' : '');
     final rawRelays = cfg['rendezvous_servers'] is List
@@ -109,6 +113,7 @@ class _SettingsPageState extends State<SettingsPage> {
     updated['auto_check_update'] = _autoUpdate;
     updated['listen_port'] = listenPort;
     updated['enable_rendezvous'] = _enableRendezvous;
+    updated['group_allow_relay'] = _groupAllowRelay;
     updated['rendezvous_servers'] = customRelays;
 
     if (widget.ctrl.saveConfig(updated)) {
@@ -271,6 +276,17 @@ class _SettingsPageState extends State<SettingsPage> {
                         decoration: InputDecoration(
                           hintText: s.t('settings.listen_port_hint'),
                         ),
+                      ),
+                      const SizedBox(height: 10),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(s.t('settings.group_allow_relay'), style: theme.textTheme.bodyMedium),
+                        subtitle: Text(
+                          s.t('settings.group_allow_relay_desc'),
+                          style: theme.textTheme.bodySmall?.copyWith(color: pal.onSurfaceVariant),
+                        ),
+                        value: _groupAllowRelay,
+                        onChanged: (v) => setState(() => _groupAllowRelay = v),
                       ),
                       const SizedBox(height: 10),
                       SwitchListTile(

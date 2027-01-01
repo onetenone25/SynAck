@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"synack/internal/platform"
@@ -38,12 +39,23 @@ type Config struct {
 	AutoCheckUpdate   bool           `json:"auto_check_update"`  // default true: auto check GitHub Releases for clean updates
 	ListenPort        int            `json:"listen_port"`        // 0 = auto dynamic (49152-65535); 1-65535 = fixed port
 	EnableRendezvous  bool           `json:"enable_rendezvous"`  // default true: on-demand E2EE signaling for IPv6 firewall hole punching
+	GroupAllowRelay   *bool          `json:"group_allow_relay,omitempty"` // desktop default true; Android default false to protect battery/5G data
 	RendezvousServers []string       `json:"rendezvous_servers,omitempty"`
 	STUNServers       []string       `json:"stun_servers,omitempty"`
 }
 
+// IsGroupRelayAllowed returns whether this device prefers acting as a Hub/relay
+// in multi-device groups (defaults to true on desktop, false on Android).
+func (c Config) IsGroupRelayAllowed() bool {
+	if c.GroupAllowRelay != nil {
+		return *c.GroupAllowRelay
+	}
+	return runtime.GOOS != "android"
+}
+
 // DefaultConfig returns conservative defaults per Section 18.
 func DefaultConfig() Config {
+	allowRelay := runtime.GOOS != "android"
 	return Config{
 		SchemaVersion:    CurrentConfigSchemaVersion,
 		DeviceName:       platform.DefaultDeviceName(),
@@ -59,6 +71,7 @@ func DefaultConfig() Config {
 		AutoCheckUpdate:  true,
 		ListenPort:       0,
 		EnableRendezvous: true,
+		GroupAllowRelay:  &allowRelay,
 	}
 }
 
