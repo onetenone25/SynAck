@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
@@ -32,6 +33,19 @@ class _SynAckAppState extends State<SynAckApp> {
   @override
   void initState() {
     super.initState();
+    FlutterError.onError = (details) {
+      FlutterError.presentError(details);
+      _ctrl.logUI('ERROR', 'FlutterError: ${details.exceptionAsString()}', {
+        'library': details.library ?? '',
+        'stack': details.stack?.toString().split('\n').take(8).join('\n') ?? '',
+      });
+    };
+    PlatformDispatcher.instance.onError = (error, stack) {
+      _ctrl.logUI('ERROR', 'Uncaught UI error: $error', {
+        'stack': stack.toString().split('\n').take(8).join('\n'),
+      });
+      return false;
+    };
     _ctrl.initialize();
   }
 

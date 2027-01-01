@@ -85,6 +85,7 @@ class SynAckPageSwitcher extends StatelessWidget {
       switchOutCurve: SynAckMotion.exitCurve,
       layoutBuilder: (currentChild, previousChildren) {
         return Stack(
+          fit: StackFit.expand,
           alignment: Alignment.topLeft,
           children: [
             ...previousChildren,
@@ -129,8 +130,18 @@ class SynAckPulseDot extends StatefulWidget {
 }
 
 class _SynAckPulseDotState extends State<SynAckPulseDot>
-    with SingleTickerProviderStateMixin {
-  AnimationController? _ctrl;
+    with TickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  bool _running = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1800),
+    );
+  }
 
   @override
   void didChangeDependencies() {
@@ -149,31 +160,29 @@ class _SynAckPulseDotState extends State<SynAckPulseDot>
   void _syncTicker() {
     final shouldRun = widget.pulsing && !SynAckMotion.reduced(context);
     if (shouldRun) {
-      _ctrl ??= AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 1800),
-      );
-      if (!_ctrl!.isAnimating) {
-        _ctrl!.repeat();
+      if (!_running) {
+        _running = true;
+        _ctrl.repeat();
       }
     } else {
-      _ctrl?.stop();
-      _ctrl?.dispose();
-      _ctrl = null;
+      if (_running) {
+        _running = false;
+        _ctrl.stop();
+        _ctrl.value = 0.0;
+      }
     }
   }
 
   @override
   void dispose() {
-    _ctrl?.dispose();
+    _ctrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final outer = widget.size * 2.1;
-    final ctrl = _ctrl;
-    if (ctrl == null) {
+    if (!_running) {
       return SizedBox(
         width: widget.size,
         height: widget.size,
@@ -191,9 +200,9 @@ class _SynAckPulseDotState extends State<SynAckPulseDot>
         width: outer,
         height: outer,
         child: AnimatedBuilder(
-          animation: ctrl,
+          animation: _ctrl,
           builder: (context, _) {
-            final t = Curves.easeOut.transform(ctrl.value);
+            final t = Curves.easeOut.transform(_ctrl.value);
             final ringSize = widget.size + (outer - widget.size) * t;
             final alpha = (1.0 - t) * 0.42;
             return Stack(

@@ -181,4 +181,27 @@ void main() {
     await tester.tap(find.text('拒绝'));
     await tester.pumpAndSettle();
   });
+
+  testWidgets('SynAckPulseDot toggles pulsing true->false->true repeatedly without Ticker error', (tester) async {
+    Widget buildDot(bool pulsing) => MaterialApp(
+          theme: SynAckTheme.light(),
+          home: Scaffold(
+            body: Center(
+              child: SynAckPulseDot(color: Colors.green, pulsing: pulsing),
+            ),
+          ),
+        );
+
+    await tester.pumpWidget(buildDot(false));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpWidget(buildDot(true));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpWidget(buildDot(false));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpWidget(buildDot(true));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpWidget(buildDot(false));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }

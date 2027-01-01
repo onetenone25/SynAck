@@ -31,7 +31,7 @@ class DeviceInfo {
   final bool portable;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> m) => DeviceInfo(
-        appVersion: (m['app_version'] ?? '0.4.1').toString(),
+        appVersion: (m['app_version'] ?? '0.4.2').toString(),
         deviceId: (m['device_id'] ?? '').toString(),
         deviceName: (m['device_name'] ?? 'SynAck').toString(),
         fingerprint: (m['fingerprint'] ?? '').toString(),
@@ -582,6 +582,10 @@ class AppController extends ChangeNotifier {
           if (st == 'completed' || st == 'failed' || st == 'cancelled') {
             activeProgress = null;
           }
+          if (st == 'failed' || st == 'cancelled' || st == 'idle') {
+            sending = false;
+            connectingSession = false;
+          }
           refreshAll();
         } else {
           notifyListeners();
@@ -699,6 +703,8 @@ class AppController extends ChangeNotifier {
           final hadSession = pairedSession != null;
           pairedSession = null;
           connectingSession = false;
+          sending = false;
+          activeProgress = null;
           if (hadSession && msg.isNotEmpty) {
             onInfoNotice?.call(msg);
           }
@@ -1229,11 +1235,34 @@ class AppController extends ChangeNotifier {
   }
 
   void cancelTransfer() {
-    _ffi?.call('cancel_transfer');
+    final res = _ffi?.call('cancel_transfer');
+    final stillActive = res != null && res['data'] is Map && (res['data'] as Map)['active'] == true;
+    if (!stillActive) {
+      sending = false;
+      connectingSession = false;
+      activeProgress = null;
+      statusMessage = '';
+      notifyListeners();
+      _syncForegroundService();
+      return;
+    }
     if (sending || connectingSession) {
       statusMessage = '正在取消...';
       notifyListeners();
     }
+  }
+
+  /// Writes non-sensitive UI diagnostics (Flutter errors, picker failures) into
+  /// Go's structured synack.log so UI-layer freezes/exceptions appear in diagnostic zips.
+  void logUI(String level, String message, [Map<String, dynamic>? fields]) {
+    if (_ffi == null || message.trim().isEmpty) return;
+    try {
+      _ffi!.call('log_ui', {
+        'level': level,
+        'message': message,
+        if (fields != null) 'fields': fields,
+      });
+    } catch (_) {}
   }
 
   void respondVerify(String requestId, bool accepted) {

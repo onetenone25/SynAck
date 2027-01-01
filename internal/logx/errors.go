@@ -17,6 +17,7 @@ const (
 	ErrInvalidArgument = "E-1001"
 	ErrInvalidState    = "E-1002"
 	ErrUserCancelled   = "E-1003"
+	ErrUIError         = "E-1004"
 
 	// E-2xxx: Discovery & connection
 	ErrDiscoveryStartFailed = "E-2001"

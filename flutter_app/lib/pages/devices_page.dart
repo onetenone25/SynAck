@@ -44,9 +44,14 @@ class _DevicesPageState extends State<DevicesPage> {
 
   Future<List<String>?> _pickFilesCommon() async {
     try {
+      widget.ctrl.logUI('INFO', 'opening file picker');
       final res = await FilePicker.platform.pickFiles(allowMultiple: true);
-      if (res == null || res.files.isEmpty) return null;
+      if (res == null || res.files.isEmpty) {
+        widget.ctrl.logUI('INFO', 'file picker cancelled or empty');
+        return null;
+      }
       final paths = res.paths.whereType<String>().where((p) => p.isNotEmpty).toList();
+      widget.ctrl.logUI('INFO', 'file picker returned', {'count': paths.length});
       if (paths.isEmpty) {
         widget.ctrl.onErrorNotice?.call(
           '无法读取所选文件',
@@ -57,6 +62,7 @@ class _DevicesPageState extends State<DevicesPage> {
       }
       return paths;
     } catch (e) {
+      widget.ctrl.logUI('ERROR', 'file picker exception: $e');
       widget.ctrl.onErrorNotice?.call(
         '选择文件失败',
         e.toString(),

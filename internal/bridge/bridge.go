@@ -379,6 +379,25 @@ func (b *Bridge) Handle(reqJSON string) string {
 		}
 		b.App.MarkRepro(args.Note)
 		return encodeOK(map[string]any{"marked": true})
+	case "log_ui":
+		var args struct {
+			Level   string         `json:"level"`
+			Message string         `json:"message"`
+			Fields  map[string]any `json:"fields"`
+		}
+		_ = json.Unmarshal(req.Args, &args)
+		msg := strings.TrimSpace(args.Message)
+		if msg != "" {
+			switch strings.ToUpper(strings.TrimSpace(args.Level)) {
+			case "ERROR":
+				b.App.Logger.Error("ui", logx.NewError(logx.ErrUIError, msg, "", nil), msg, args.Fields)
+			case "WARN":
+				b.App.Logger.Warn("ui", logx.ErrUIError, msg, args.Fields)
+			default:
+				b.App.Logger.Info("ui", msg, args.Fields)
+			}
+		}
+		return encodeOK(map[string]any{"logged": true})
 	case "check_update":
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
